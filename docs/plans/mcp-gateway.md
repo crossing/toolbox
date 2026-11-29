@@ -60,7 +60,13 @@ domain). Three cooperating parts:
    the audit log (timestamp, tool, arg summary, upstream status, caller — see
    `gateway/src/caller.ts`: the model-declared `caller` argument every write
    tool requires, plus Claude Code's `_meta` tool_use id and the headers and
-   OAuth client the request carried). Upstream
+   OAuth client the request carried). Verified live 2026-11-29 through the
+   claude.ai connector from Claude Code 2.1.330: the `_meta` tool_use id
+   arrives (and matches the session transcript), as do `clientInfo`
+   (`claude-code 2.1.330`) and a user agent of `Claude-User` (claude.ai's
+   backend, not the local client). No session header and no OAuth client id
+   arrive. A call without `caller` is refused at schema validation, before
+   the audit wrapper, so refusals of that kind leave no audit row. Upstream
    refresh tokens move here from grant props — this is the structural change
    that makes "enable Drive later" and "N accounts" possible without
    reconnecting the connector. Vault rows holding tokens are encrypted with
