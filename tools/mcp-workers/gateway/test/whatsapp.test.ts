@@ -46,6 +46,7 @@ function fakeBridge(overrides: Partial<WhatsAppBridgeApi> = {}): WhatsAppBridgeA
     requestPairingCode: notImplemented as never,
     unpair: notImplemented as never,
     syncNow: async () => ({ ok: true, messages: 1, chats: 0, detail: null }),
+    fetchHistory: notImplemented as never,
     setAutoSync: notImplemented as never,
     setVerbose: notImplemented as never,
     setUseLatestVersion: notImplemented as never,
@@ -159,6 +160,7 @@ describe("whatsapp tool registration", () => {
       "whatsapp_create_group",
       "whatsapp_delete_chat",
       "whatsapp_download_media",
+      "whatsapp_fetch_history",
       "whatsapp_get_chat",
       "whatsapp_get_contact_chats",
       "whatsapp_get_direct_chat_by_contact",
@@ -185,7 +187,7 @@ describe("whatsapp tool registration", () => {
       if (MUTATING.includes(tool.name)) {
         expect(tool.annotations, tool.name).toMatchObject({ readOnlyHint: false, destructiveHint: true });
         expect((tool.inputSchema as { required?: string[] }).required, tool.name).toContain("confirm");
-      } else if (!tool.name.includes("send") && tool.name !== "whatsapp_sync_now") {
+      } else if (!tool.name.includes("send") && !["whatsapp_sync_now", "whatsapp_fetch_history"].includes(tool.name)) {
         expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
       }
     }
@@ -222,7 +224,41 @@ describe("whatsapp tool registration", () => {
     const { tools } = await client.listTools();
     expect(tools.some((tool) => tool.name.includes("send"))).toBe(false);
     expect(tools.some((tool) => tool.name === "whatsapp_sync_now")).toBe(false);
+    expect(tools.some((tool) => tool.name === "whatsapp_fetch_history")).toBe(false);
     expect(tools.some((tool) => tool.name === "whatsapp_create_group")).toBe(false);
+  });
+
+  it("passes a history request through and reports a refusal as an error", async () => {
+    const calls: unknown[][] = [];
+    const client = await connect(
+      fakeBridge({
+        fetchHistory: async (...args: unknown[]) => {
+          calls.push(args);
+          return args[0] === "unknown"
+            ? { ok: false, detail: "no chat unknown@s.whatsapp.net in the store" }
+            : {
+                ok: true,
+                chatJid: "120363000000000000@g.us",
+                anchor: { id: "A1", timestamp: "2026-12-05T11:38:34.000Z" },
+                requested: 20,
+                received: 2,
+                added: 2,
+                oldest: { id: "OLD", timestamp: "2026-12-01T09:00:00.000Z" },
+              };
+        },
+      }),
+    );
+    const ok = await client.callTool({
+      name: "whatsapp_fetch_history",
+      arguments: { chat_jid: "120363000000000000@g.us", count: 20, before_message_id: "A1" },
+    });
+    expect(ok.isError).toBeFalsy();
+    expect(calls[0]).toEqual(["120363000000000000@g.us", 20, "A1"]);
+    expect(JSON.parse((ok.content as { text: string }[])[0]!.text)).toMatchObject({ added: 2, oldest: { id: "OLD" } });
+
+    const refused = await client.callTool({ name: "whatsapp_fetch_history", arguments: { chat_jid: "unknown" } });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("no chat unknown");
   });
 
   it("never puts the pairing code in a tool result", async () => {

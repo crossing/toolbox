@@ -549,6 +549,25 @@ export function registerWhatsappWriteTools(
     },
     async () => bridgeRunChecked(async () => (await bridge()).syncNow()),
   );
+
+  server.registerTool(
+    "whatsapp_fetch_history",
+    {
+      description:
+        "Ask the paired phone for older messages in one chat and store them. WhatsApp returns up to `count` messages sent before an anchor: by default the newest message the bridge has stored for that chat, which back-fills a gap left while the bridge was offline. To page further back, pass the `oldest.id` from the previous result as before_message_id. The phone must be online. A chat with no stored message has no anchor, so it cannot be fetched.",
+      inputSchema: z.object({
+        chat_jid: JID_OR_PHONE,
+        count: z.number().int().min(1).max(50).optional().describe("Messages to ask for (default and maximum 50)"),
+        before_message_id: z
+          .string()
+          .optional()
+          .describe("Anchor on this stored message instead of the newest one: `oldest.id` from a previous call"),
+      }),
+      annotations: WRITE,
+    },
+    async ({ chat_jid, count, before_message_id }) =>
+      bridgeRunChecked(async () => (await bridge()).fetchHistory(chat_jid, count, before_message_id)),
+  );
 }
 
 export async function bridgeStatusOrNull(env: Env) {
