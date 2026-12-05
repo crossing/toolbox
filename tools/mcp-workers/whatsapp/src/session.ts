@@ -645,6 +645,74 @@ export class Session {
     return this.waitForUpdate((update) => Boolean(update.qr), timeoutMs);
   }
 
+  /**
+   * Ask the paired phone for up to `count` messages in the anchor's chat that
+   * were sent before the anchor, and resolve with them once they arrive.
+   *
+   * The request goes out as a peer-data-operation message to our own phone.
+   * The phone answers with an ON_DEMAND history-sync notification, which
+   * Baileys downloads and emits as `messaging-history.set`. The constructor's
+   * listener stores those rows before this one fires. The answer names the
+   * request by `peerDataRequestSessionId`. Baileys' event buffer can merge
+   * history sets and drop that id, so an ON_DEMAND set without an id is also
+   * taken as the answer.
+   *
+   * It needs the phone online. An offline phone never answers, and the
+   * timeout is the only signal.
+   */
+  fetchHistory(
+    anchor: { key: WAMessageKey; timestampMs: number },
+    count: number,
+    timeoutMs: number,
+  ): Promise<{ messages: WAMessage[]; requestId: string | null }> {
+    return new Promise((resolve, reject) => {
+      let requestId: string | null = null;
+      let done = false;
+      const ev = this.sock.ev;
+      const finish = (outcome: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        ev.off("messaging-history.set", onHistory);
+        ev.off("connection.update", onClose);
+        outcome();
+      };
+      const onHistory = (set: { messages?: WAMessage[]; syncType?: number | null; peerDataRequestSessionId?: string | null }) => {
+        if (set.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return;
+        const sessionId = set.peerDataRequestSessionId ?? null;
+        if (requestId && sessionId && sessionId !== requestId) return;
+        finish(() => resolve({ messages: set.messages ?? [], requestId }));
+      };
+      const onClose = (update: Partial<ConnectionState>) => {
+        if (update.connection === "close") {
+          finish(() => reject(new Error(this.waiters.closeReason())));
+        }
+      };
+      const timer = setTimeout(
+        () =>
+          finish(() =>
+            reject(
+              new Error(
+                `the phone did not answer the history request within ${Math.round(timeoutMs / 1000)}s — is it online?`,
+              ),
+            ),
+          ),
+        timeoutMs,
+      );
+      // Listening before sending: the answer can only follow the request, but
+      // nothing is lost by being ready early.
+      ev.on("messaging-history.set", onHistory);
+      ev.on("connection.update", onClose);
+      this.sock.fetchMessageHistory(count, anchor.key, anchor.timestampMs).then(
+        (id) => {
+          requestId = id ?? null;
+          this.handlers.log("info", `history request ${requestId ?? "?"} sent for ${anchor.key.remoteJid}: ${count} before ${anchor.key.id}`);
+        },
+        (err: unknown) => finish(() => reject(err instanceof Error ? err : new Error(String(err)))),
+      );
+    });
+  }
+
   /** The socket-level trace of this connection, newest last. */
   wsTrace(): string[] {
     return [...wsDebug];

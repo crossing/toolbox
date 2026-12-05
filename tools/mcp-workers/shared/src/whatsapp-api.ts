@@ -126,6 +126,25 @@ export interface SyncResult {
   detail: string | null;
 }
 
+/**
+ * The phone's answer to an on-demand history request for one chat. WhatsApp
+ * returns messages sent *before* the anchor, newest first, up to the count.
+ */
+export interface FetchHistoryResult {
+  ok: boolean;
+  chatJid?: string;
+  /** The stored message the request was anchored on. */
+  anchor?: { id: string; timestamp: string };
+  requested?: number;
+  /** Messages in the phone's answer. */
+  received?: number;
+  /** How many of them the store did not already have. */
+  added?: number;
+  /** The oldest message received: pass its id as the next anchor to page further back. */
+  oldest?: { id: string; timestamp: string } | null;
+  detail?: string;
+}
+
 export interface PairingResult {
   code: string;
   phoneNumber: string;
@@ -432,6 +451,12 @@ export interface WhatsAppBridgeApi {
   requestPairingCode(phoneNumber: string): Promise<PairingResult>;
   unpair(): Promise<{ ok: boolean }>;
   syncNow(): Promise<SyncResult>;
+  /**
+   * Ask the paired phone for up to `count` messages in one chat sent before an
+   * anchor message (default: the newest one stored), and store them. Back-fills
+   * a gap left while the bridge was offline; page back with `beforeMessageId`.
+   */
+  fetchHistory(chatJid: string, count?: number, beforeMessageId?: string): Promise<FetchHistoryResult>;
   setAutoSync(enabled: boolean): Promise<{ enabled: boolean; nextAlarmAt: number | null }>;
   /** Forward Baileys' own logs and every inbound stanza into the bridge log. */
   setVerbose(enabled: boolean): Promise<{ verbose: boolean }>;

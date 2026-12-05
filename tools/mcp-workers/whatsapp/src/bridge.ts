@@ -20,6 +20,7 @@ import type {
   CreateGroupResult,
   ContactRow,
   DeleteChatResult,
+  FetchHistoryResult,
   GroupInfoResult,
   GroupInviteResult,
   GroupParticipantAction,
@@ -45,7 +46,7 @@ import type {
   WhatsAppBridgeApi,
 } from "@toolbox/mcp-shared";
 import { WHATSAPP_SEND_BYTE_CAP } from "@toolbox/mcp-shared";
-import { Curve, fetchLatestWaWebVersion, generateMessageIDV2, MEDIA_PATH_MAP, proto } from "baileys";
+import { Curve, fetchLatestWaWebVersion, generateMessageIDV2, MEDIA_PATH_MAP, proto, toNumber } from "baileys";
 import type { WAVersion } from "baileys";
 import { makeSqlAuthState, type SqlAuthState } from "./auth";
 import { archiveChatOnSocket, checkRevocable, deleteChatOnSocket, revokeMessageOnSocket, type ChatOpsSocket } from "./chatops";
@@ -122,6 +123,13 @@ const MAX_DEVICE_NAME = 40;
 
 /** Baileys re-buffers events right after the drain marker; wait it out. */
 const POST_DRAIN_SETTLE_MS = 3000;
+
+// On-demand history. WhatsApp Web asks for 50 at a time. The reply wait is
+// kept short enough that open + drain + settle + reply stay under the minute
+// an MCP client gives a tool call.
+const HISTORY_DEFAULT_COUNT = 50;
+const HISTORY_MAX_COUNT = 50;
+const HISTORY_REPLY_TIMEOUT_MS = 30_000;
 
 // No legitimate connection lives longer than this: a cycle's waits add up to
 // about three minutes, and a pairing window is three. Past it, an in-progress
@@ -759,6 +767,68 @@ export class WhatsAppBridge extends DurableObject<BridgeEnv> implements WhatsApp
       return { ok: false, messages: 0, chats: 0, detail: "no device is paired" };
     }
     return this.runCycle();
+  }
+
+  async fetchHistory(chatJid: string, count?: number, beforeMessageId?: string): Promise<FetchHistoryResult> {
+    let jid = "";
+    let anchor: { id: string; fromMe: boolean; timestampMs: number } | null = null;
+    const requested = Math.min(Math.max(Math.trunc(count ?? HISTORY_DEFAULT_COUNT), 1), HISTORY_MAX_COUNT);
+    const refused = this.refusal(() => {
+      jid = this.knownChatJid(chatJid);
+      if (beforeMessageId) {
+        const facts = this.store.messageFacts(jid, beforeMessageId);
+        if (!facts) throw new Error(`no message ${beforeMessageId} stored in ${jid}`);
+        anchor = { id: beforeMessageId, fromMe: facts.isFromMe, timestampMs: Date.parse(facts.timestamp) };
+      } else {
+        const last = this.store.lastMessageKey(jid);
+        if (!last) {
+          throw new Error(
+            `no stored message in ${jid} to anchor on — WhatsApp only returns history older than a message the bridge already has`,
+          );
+        }
+        anchor = { id: last.id, fromMe: last.fromMe, timestampMs: last.timestampSeconds * 1000 };
+      }
+    });
+    if (refused) return refused;
+    const at = anchor!;
+    const anchorInfo = { id: at.id, timestamp: new Date(at.timestampMs).toISOString() };
+    return this.withSocket(async (session): Promise<FetchHistoryResult> => {
+      // Let the offline queue go first: until the drain, Baileys buffers
+      // events, and a history answer would sit in that buffer.
+      await session.waitForDrain(90_000);
+      await scheduler.wait(POST_DRAIN_SETTLE_MS);
+      const before = this.store.counts().messages;
+      const reply = await session.fetchHistory(
+        { key: { remoteJid: jid, id: at.id, fromMe: at.fromMe }, timestampMs: at.timestampMs },
+        requested,
+        HISTORY_REPLY_TIMEOUT_MS,
+      );
+      const added = this.store.counts().messages - before;
+      let oldest: { id: string; timestamp: string } | null = null;
+      for (const message of reply.messages) {
+        const seconds = toNumber(message.messageTimestamp ?? 0);
+        if (!message.key?.id || !seconds) continue;
+        const timestamp = new Date(seconds * 1000).toISOString();
+        if (!oldest || timestamp < oldest.timestamp) oldest = { id: message.key.id, timestamp };
+      }
+      this.log("info", `history for ${jid}: ${reply.messages.length} received, ${added} new`, {
+        event: "history-fetch",
+        jid,
+        requested,
+        received: reply.messages.length,
+        added,
+      });
+      return {
+        ok: true,
+        chatJid: jid,
+        anchor: anchorInfo,
+        requested,
+        received: reply.messages.length,
+        added,
+        oldest,
+        ...(reply.messages.length === 0 ? { detail: "the phone has nothing older than the anchor in this chat" } : {}),
+      };
+    });
   }
 
   // Connect, let WhatsApp hand over whatever it queued, disconnect. Never
