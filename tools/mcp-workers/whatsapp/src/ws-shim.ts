@@ -66,8 +66,7 @@ export default class WorkerdWebSocket extends EventEmitter {
     try {
       resp = await fetch(httpUrl, { headers });
     } catch (err) {
-      this.readyState = CLOSED;
-      this.emit("error", err instanceof Error ? err : new Error(String(err)));
+      this.fail(err instanceof Error ? err : new Error(String(err)));
       return;
     }
     const socket = (resp as unknown as { webSocket?: WebSocket }).webSocket;
@@ -83,9 +82,8 @@ export default class WorkerdWebSocket extends EventEmitter {
       return;
     }
     if (resp.status !== 101 || !socket) {
-      this.readyState = CLOSED;
       this.emit("unexpected-response");
-      this.emit("error", new Error(`websocket upgrade failed (status ${resp.status})`));
+      this.fail(new Error(`websocket upgrade failed (status ${resp.status})`));
       return;
     }
     // workerd delivers binary frames as Blob (the arraybuffer binaryType
@@ -122,10 +120,9 @@ export default class WorkerdWebSocket extends EventEmitter {
       this.emit("close", event.code, Buffer.from(event.reason ?? ""));
     });
     socket.addEventListener("error", (event: Event) => {
-      this.readyState = CLOSED;
       const msg = (event as unknown as { message?: string }).message ?? "websocket error";
       dbg(`error ${msg}`);
-      this.emit("error", new Error(msg));
+      this.fail(new Error(msg));
     });
     dbg("open");
     this.emit("open");
@@ -173,6 +170,19 @@ export default class WorkerdWebSocket extends EventEmitter {
       return;
     }
     setTimeout(() => this.finishClose(code ?? 1006, "close event never arrived"), 5000);
+  }
+
+  // node-ws always follows `error` with `close`, and Baileys relies on that.
+  // When a <failure> stanza ends the session, Baileys calls close() and then
+  // awaits `close` before it reports the disconnect. workerd often answers
+  // that close with an `error` ("Network connection lost") and no close event.
+  // An error that only marked the socket CLOSED turned the 5 s fallback in
+  // close() into a no-op, so the await never returned. The failure reason
+  // (405, 401, …) was lost and the sync cycle timed out silently after 60 s.
+  private fail(err: Error): void {
+    if (this.readyState === CLOSED) return;
+    this.emit("error", err);
+    this.finishClose(1006, err.message);
   }
 
   private finishClose(code: number, reason: string): void {

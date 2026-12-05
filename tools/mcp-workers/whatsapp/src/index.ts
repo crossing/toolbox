@@ -12,7 +12,7 @@ import { applyProtobufWorkerdFix } from "./protobuf-workerd-fix";
 // it rejects is computed in JS instead. Installed here, at the entry module,
 // before any request or alarm can reach the bridge. Baileys reads
 // `crypto.subtle`'s methods at call time, so patching the object is enough.
-export const PBKDF2_SHIM_INSTALLED = installHighIterationPbkdf2();
+installHighIterationPbkdf2();
 
 // protobufjs' Node-Buffer writer sizes a string field with Buffer.byteLength but
 // writes it with Buffer.utf8Write, and on edge workerd those disagree for any
@@ -21,12 +21,16 @@ export const PBKDF2_SHIM_INSTALLED = installHighIterationPbkdf2();
 // whose text held a £, dash or accented letter. Patch protobufjs to use its own
 // consistent pure-JS utf8 for strings. Installed at the entry module, before the
 // bridge (and its Baileys import) loads, so every encode uses the fixed writer.
-export const PROTOBUF_WORKERD_FIX_APPLIED = applyProtobufWorkerdFix();
+applyProtobufWorkerdFix();
 
 // Keep this a static import: workerd only compiles WebAssembly during startup,
 // and the chain index → bridge → auth → "baileys" is what gets the crypto
 // bridge's module compiled at the one moment it is allowed.
-export { WhatsAppBridge, SYNC_INTERVAL_MS } from "./bridge";
+// Only the Durable Object class and the default handler may be exported:
+// workerd treats every export of the entry module as an entrypoint and
+// refuses to start when one is a plain value. Deployed workerd tolerated
+// that, local `wrangler dev` did not.
+export { WhatsAppBridge } from "./bridge";
 export type { BridgeEnv } from "./bridge";
 
 export default {
