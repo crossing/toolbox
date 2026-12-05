@@ -5,7 +5,7 @@
   "type": "module",
   "dependencies": {
     "@toolbox/mcp-shared": "*",
-    "baileys": "7.0.0-rc14",
+    "baileys": "7.0.2",
     "pino": "^9.6.0"
   }
 }
