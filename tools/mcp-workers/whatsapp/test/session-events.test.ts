@@ -13,6 +13,12 @@ class FakeSocket {
   ev = Object.assign(new EventEmitter(), { flush: () => {} });
   ws = new EventEmitter();
   ended = false;
+  historyRequests: unknown[][] = [];
+  historyRequestId: string | undefined = "PDO-1";
+  async fetchMessageHistory(...args: unknown[]) {
+    this.historyRequests.push(args);
+    return this.historyRequestId;
+  }
   end() {
     this.ended = true;
   }
@@ -88,5 +94,60 @@ describe("Session event wiring", () => {
     expect(onMessageUpdates).not.toHaveBeenCalled();
     const second = open();
     expect(() => second.sock.ev.emit("message-receipt.update", [{ key: { id: "X" }, receipt: {} }])).not.toThrow();
+  });
+});
+
+describe("Session.fetchHistory", () => {
+  beforeEach(() => sockets.splice(0));
+
+  const ON_DEMAND = proto.HistorySync.HistorySyncType.ON_DEMAND;
+  const anchor = { key: { remoteJid: "120363000000000001@g.us", id: "A1", fromMe: false }, timestampMs: 1796470000000 };
+  const msg = (id: string) => ({ key: { remoteJid: "120363000000000001@g.us", id }, messageTimestamp: 1796400000 });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("sends the request and resolves with the phone's ON_DEMAND answer, stored first", async () => {
+    const onMessages = vi.fn();
+    const { session, sock } = open({ onMessages });
+    const pending = session.fetchHistory(anchor, 20, 5000);
+    await settle();
+    expect(sock.historyRequests).toEqual([[20, anchor.key, anchor.timestampMs]]);
+    // Not the answer: another sync type, then another request's answer.
+    sock.ev.emit("messaging-history.set", { messages: [msg("X")], chats: [], syncType: proto.HistorySync.HistorySyncType.RECENT });
+    sock.ev.emit("messaging-history.set", { messages: [msg("Y")], chats: [], syncType: ON_DEMAND, peerDataRequestSessionId: "PDO-other" });
+    sock.ev.emit("messaging-history.set", { messages: [msg("M1"), msg("M2")], chats: [], syncType: ON_DEMAND, peerDataRequestSessionId: "PDO-1" });
+    const reply = await pending;
+    expect(reply.requestId).toBe("PDO-1");
+    expect(reply.messages.map((m) => m.key.id)).toEqual(["M1", "M2"]);
+    // The constructor's listener stored every set as history, the answer included.
+    expect(onMessages).toHaveBeenLastCalledWith([msg("M1"), msg("M2")], "history");
+  });
+
+  it("takes an ON_DEMAND set without a session id as the answer (merged by the event buffer)", async () => {
+    const { session, sock } = open();
+    const pending = session.fetchHistory(anchor, 50, 5000);
+    await settle();
+    sock.ev.emit("messaging-history.set", { messages: [], chats: [], syncType: ON_DEMAND });
+    await expect(pending).resolves.toMatchObject({ messages: [] });
+  });
+
+  it("rejects when the socket closes before the phone answers", async () => {
+    const { session, sock } = open();
+    const pending = session.fetchHistory(anchor, 50, 5000);
+    await settle();
+    sock.ev.emit("connection.update", { connection: "close" });
+    await expect(pending).rejects.toThrow(/connection closed/);
+  });
+
+  it("says the phone may be offline when no answer comes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { session } = open();
+      const pending = session.fetchHistory(anchor, 50, 30_000);
+      const assertion = expect(pending).rejects.toThrow(/did not answer the history request within 30s — is it online/);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
