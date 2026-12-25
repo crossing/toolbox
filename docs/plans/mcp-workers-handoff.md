@@ -1,8 +1,8 @@
 # mcp-workers handoff
 
 > **Historical in part.** The standalone `freeagent-mcp` and `gws-mcp` workers
-> described below were replaced by the gateway, and their source was removed on
-> 2026-12-25. See [../mcp-workers-infra.md](../mcp-workers-infra.md) for what
+> described below were replaced by the gateway, and both were deleted, source and
+> deployment, on 2026-12-25. See [../mcp-workers-infra.md](../mcp-workers-infra.md) for what
 > is still deployed.
 
 State of the hosted-MCP migration as of 2026-08-21, written for whoever picks
