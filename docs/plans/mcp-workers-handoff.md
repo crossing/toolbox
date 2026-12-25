@@ -1,5 +1,10 @@
 # mcp-workers handoff
 
+> **Historical in part.** The standalone `freeagent-mcp` and `gws-mcp` workers
+> described below were replaced by the gateway, and their source was removed on
+> 2026-12-25. See [../mcp-workers-infra.md](../mcp-workers-infra.md) for what
+> is still deployed.
+
 State of the hosted-MCP migration as of 2026-08-21, written for whoever picks
 this up next (human or agent). The design rationale lives in
 [mcp-workers.md](mcp-workers.md); this is the operational state. The full
@@ -91,7 +96,7 @@ revocation from the CLIs').
 
 ## Deploy / infra
 
-- Deploy: `npm run deploy:freeagent` / `npm run deploy:gws` from
+- Deploy: `npm run deploy:gateway` / `npm run deploy:whatsapp` from
   `tools/mcp-workers/` with `CLOUDFLARE_API_TOKEN` as above.
 - Custom domains are attached once via the Workers Domains API
   (`PUT /accounts/{account}/workers/domains`), NOT via wrangler routes — the

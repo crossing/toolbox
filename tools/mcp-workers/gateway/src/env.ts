@@ -15,10 +15,10 @@ export interface Env {
   // no socket, so a deploy evicting it costs nothing.
   SMS_INBOX: DurableObjectNamespace;
   // Secrets (op-cf-secrets):
-  GWS_CLIENT_ID: string; // Google web client, shared with gws-mcp until it retires
+  GWS_CLIENT_ID: string; // the Google web client named "gws-mcp", after a retired worker
   GWS_CLIENT_SECRET: string;
   ALLOWED_EMAILS: string; // comma-separated Google account emails
-  FREEAGENT_CLIENT_ID: string; // FreeAgent app, shared with freeagent-mcp until it retires
+  FREEAGENT_CLIENT_ID: string; // the FreeAgent app named "freeagent-mcp", after a retired worker
   FREEAGENT_CLIENT_SECRET: string;
   ALLOWED_COMPANY: string; // FreeAgent company subdomain of the owner
   VAULT_KEY: string; // base64 32-byte AES-GCM key for vault ciphertext

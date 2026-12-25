@@ -17,8 +17,6 @@ let
       lib.fileset.unions [
         (lib.fileset.maybeMissing ../../tools/mcp-workers/node_modules)
         (lib.fileset.maybeMissing ../../tools/mcp-workers/shared/node_modules)
-        (lib.fileset.maybeMissing ../../tools/mcp-workers/freeagent/node_modules)
-        (lib.fileset.maybeMissing ../../tools/mcp-workers/freeagent/.wrangler)
       ]
     );
   };
