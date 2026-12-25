@@ -25,11 +25,16 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["SmsInbox"]
+    },
+    {
+      // The McpAgent session class; MCP has been served statelessly since
+      // 2026-10-17. Versions from before this tag cannot be rolled back to.
+      "tag": "v3",
+      "deleted_classes": ["GatewayMCP"]
     }
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "GATEWAY_MCP", "class_name": "GatewayMCP" },
       { "name": "USER_VAULT", "class_name": "UserVault" },
       { "name": "SMS_INBOX", "class_name": "SmsInbox" },
       // Cross-script: the WhatsApp bridge object is defined and migrated by

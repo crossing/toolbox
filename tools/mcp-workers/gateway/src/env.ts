@@ -5,7 +5,6 @@ import type { UserVault } from "./vault";
 export interface Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
-  GATEWAY_MCP: DurableObjectNamespace;
   USER_VAULT: DurableObjectNamespace<UserVault>;
   // The WhatsApp bridge Durable Object lives in its own Worker script so that
   // gateway deploys never evict a live WhatsApp session; cross-script stubs

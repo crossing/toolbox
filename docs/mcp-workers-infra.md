@@ -65,9 +65,9 @@ npx wrangler kv namespace list          # confirm ids/titles
 npx wrangler kv namespace delete --namespace-id <id>
 ```
 
-### Durable Object namespaces (4)
+### Durable Object namespaces (3)
 
-`gateway-mcp_GatewayMCP` (retired: MCP sessions under `McpAgent`; now a stub kept for rollback, MCP is served statelessly), **`gateway-mcp_UserVault`**
+**`gateway-mcp_UserVault`**
 (per-identity vault: service toggles, linked-account refresh tokens as
 AES-GCM ciphertext, audit log), **`whatsapp-bridge_WhatsAppBridge`** (the
 WhatsApp session: Signal keys, chats and messages), and `gateway-mcp_SmsInbox` (received SMS and send records). All SQLite-backed, all removed when their Worker
@@ -199,9 +199,8 @@ The Desktop client is why a new one was needed at all: Google refuses
 `https://` redirect URIs on Desktop clients, so a hosted Worker cannot use
 it. The project has no API keys and no service accounts.
 
-The client is named after a Worker retired on 2026-12-25. Its live redirect URI
-is `https://mcp.xing.works/callback`; `https://gws-mcp.xing.works/callback` is a
-leftover to remove. Its id/secret are the `mcp_client_id`
+The client is named after a Worker retired on 2026-12-25. Its only redirect
+URI is `https://mcp.xing.works/callback`. Its id/secret are the `mcp_client_id`
 / `mcp_client_secret` fields in 1Password. Deleting this client breaks the
 gateway's identity sign-in *and* its Google account linking — it is the
 single Google credential the gateway has.
@@ -248,9 +247,8 @@ deleting.**
 | `freeagent-mcp` | 2026-08-21 | **This work** — delete on teardown |
 | `Freeagent CLI` | 2013-05-05 | The `freeagent` CLI, removed from this repo on 2026-12-25 — not part of this stack |
 
-`freeagent-mcp` is named after a Worker retired on 2026-12-25. Its live
-redirect URI is `https://mcp.xing.works/callback`;
-`https://freeagent-mcp.xing.works/callback` is a leftover to remove. Its OAuth identifier and secret are the `mcp_client_id` /
+`freeagent-mcp` is named after a Worker retired on 2026-12-25. Its only
+redirect URI is `https://mcp.xing.works/callback`. Its OAuth identifier and secret are the `mcp_client_id` /
 `mcp_client_secret` fields in 1Password.
 
 The app page also manages secrets directly — "Generate new secret" adds one

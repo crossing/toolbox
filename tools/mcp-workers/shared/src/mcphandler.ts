@@ -6,12 +6,11 @@
 // never share a server), and it means a tool list always reflects the grant
 // and configuration as they are now, not as they were when a session opened.
 //
-// Kept out of index.ts: agents/mcp/server and cloudflare:workers are
+// Kept out of index.ts: agents/mcp/server is
 // worker-only, and the tests import index.ts under plain Node.
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
-import { DurableObject } from "cloudflare:workers";
 
 /**
  * Browser Origins the handler accepts. createMcpHandler refuses a request
@@ -42,18 +41,4 @@ export function statelessMcpHandler<E, P>(route: string, build: BuildServer<E, P
       })(request, env, ctx);
     },
   };
-}
-
-/**
- * The class each worker's sessions used to live in under McpAgent. Nothing
- * routes to it any more; it stays exported so that rolling back to the
- * McpAgent build needs no Durable Object migration. Delete it, with a
- * `deleted_classes` migration, once the stateless build has settled.
- */
-export class RetiredSessionObject extends DurableObject {
-  override fetch(): Response {
-    return new Response("this MCP server no longer keeps sessions", { status: 410 });
-  }
-  // McpAgent could leave an alarm armed; let it fire into nothing.
-  override alarm(): void {}
 }
