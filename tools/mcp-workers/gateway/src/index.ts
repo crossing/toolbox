@@ -14,7 +14,7 @@ import {
   type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/server";
-import { RetiredSessionObject, statelessMcpHandler } from "@toolbox/mcp-shared/src/mcphandler";
+import { statelessMcpHandler } from "@toolbox/mcp-shared/src/mcphandler";
 import {
   decodeAuthRequest,
   encodeAuthRequest,
@@ -164,8 +164,6 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
 }
 
 const mcpHandler = statelessMcpHandler("/mcp", buildServer);
-
-export class GatewayMCP extends RetiredSessionObject {}
 
 function htmlError(status: number, message: string): Response {
   return new Response(
