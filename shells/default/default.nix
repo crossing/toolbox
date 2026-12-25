@@ -3,7 +3,6 @@
 , shellcheck
 , shfmt
 , jq
-, oauth2c
 , sops
 , age
 , nixpkgs-fmt
@@ -16,7 +15,6 @@ mkShell {
     shellcheck
     shfmt
     jq
-    oauth2c
     sops
     age
     nixpkgs-fmt

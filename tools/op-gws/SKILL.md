@@ -127,4 +127,4 @@ The refresh token does not expire in normal use; re-onboard only if it is revoke
 - The item lookup passes the reference verbatim to `op item get`; account names and
   item names must not contain `,` or `=`.
 - Client secret and refresh token appear transiently in the curl argument list on this
-  machine (same exposure as op-oauth2c passing them to oauth2c).
+  machine.

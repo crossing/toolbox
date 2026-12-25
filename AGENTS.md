@@ -46,7 +46,7 @@ repository root.
 `home-ops` takes this flake as an input and installs from it. Two things there are
 load-bearing:
 
-- `packages.<system>.safe-op` and `.op-oauth2c` keep those exact attribute paths.
+- `packages.<system>.safe-op` keeps that exact attribute path.
 - `overlays.default` is the preferred interface, matching how home-ops surfaces its
   other flake inputs.
 

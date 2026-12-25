@@ -1,3 +1,6 @@
+> **Partly retired 2026-12-25.** `freeagent`, `op-freeagent` and `op-oauth2c` were removed;
+> the hosted MCP gateway covers FreeAgent. The `op-gws` half is still live.
+
 # Plan: 1Password-backed OAuth for gws and freeagent
 
 Status of the work on this branch and the setup that still has to happen outside the
