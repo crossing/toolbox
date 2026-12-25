@@ -8,9 +8,9 @@
 # /proc/*/cmdline), the terminal, or disk. Rotation = edit the field in
 # 1Password, re-run this script.
 #
-# Current backend: classic per-worker secrets. Nothing is shared across
-# workers yet; when gws-mcp lands and shares e.g. ALLOWED_EMAILS, the
-# account-level Secrets Store (beta) slots in behind the same manifest.
+# Current backend: classic per-worker secrets. If two workers ever need the
+# same one, the account-level Secrets Store (beta) slots in behind the same
+# manifest.
 #
 # Run from a persistent op shell (tmux "opshell") with:
 #   CLOUDFLARE_API_TOKEN=$(op read "op://Private/cloudflare.com/api_token_wrangler-mcp-workers") \

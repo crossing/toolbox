@@ -29,14 +29,12 @@ tearing down mcp-workers.
 Account and zone IDs: `npx wrangler whoami`, or the dashboard URL. All
 commands below need `CLOUDFLARE_API_TOKEN` (see *Credentials*).
 
-### Workers (4)
+### Workers (2)
 
 | Worker | Custom domain | Purpose | Retire when |
 |---|---|---|---|
 | `gateway-mcp` | `mcp.xing.works` | The gateway — the only connector claude.ai needs | Tearing down the whole stack |
 | `whatsapp-bridge` | none, by design | Hosts the WhatsApp bridge Durable Object; reached only over the gateway's cross-script binding | Tearing down the whole stack, or abandoning G4 |
-| `gws-mcp` | `gws-mcp.xing.works` | Pre-gateway Gmail/Drive worker | Superseded by gateway G1; retire after probation |
-| `freeagent-mcp` | `freeagent-mcp.xing.works` | Pre-gateway FreeAgent worker | Superseded by gateway G2/G3; retire after probation |
 
 `whatsapp-bridge` the Worker is unrelated to the former `tools/whatsapp-bridge`,
 the local Go bridge it mirrored until that was retired on 2026-09-16. Deleting
@@ -52,15 +50,14 @@ namespaces or the upstream OAuth apps.
 npx wrangler delete -c tools/mcp-workers/<worker>/wrangler.jsonc --name <worker>
 ```
 
-### KV namespaces (3)
+### KV namespaces (1)
 
-One per worker, holding `workers-oauth-provider` grants (client
+`gateway-mcp-oauth` holds the gateway's `workers-oauth-provider` grants (client
 registrations, auth codes, refresh tokens for the *downstream* MCP clients).
-IDs are committed in each `wrangler.jsonc`; titles are `gateway-mcp-oauth`,
-`gws-mcp-oauth`, `freeagent-mcp-oauth`.
+Its ID is committed in `gateway/wrangler.jsonc`.
 
-Deleting one invalidates every connector grant for that worker — clients
-simply reconnect. They are **not** removed with the Worker; delete
+Deleting it invalidates every connector grant — clients
+simply reconnect. It is **not** removed with the Worker; delete it
 explicitly:
 
 ```
@@ -68,13 +65,12 @@ npx wrangler kv namespace list          # confirm ids/titles
 npx wrangler kv namespace delete --namespace-id <id>
 ```
 
-### Durable Object namespaces (5)
+### Durable Object namespaces (4)
 
 `gateway-mcp_GatewayMCP` (retired: MCP sessions under `McpAgent`; now a stub kept for rollback, MCP is served statelessly), **`gateway-mcp_UserVault`**
 (per-identity vault: service toggles, linked-account refresh tokens as
 AES-GCM ciphertext, audit log), **`whatsapp-bridge_WhatsAppBridge`** (the
-WhatsApp session: Signal keys, chats and messages), `gws-mcp_GwsMCP` and
-`freeagent-mcp_FreeagentMCP` (retired stubs, as for `GatewayMCP`). All SQLite-backed, all removed when their Worker
+WhatsApp session: Signal keys, chats and messages), and `gateway-mcp_SmsInbox` (received SMS and send records). All SQLite-backed, all removed when their Worker
 is deleted.
 
 `whatsapp-bridge_WhatsAppBridge` holds **Signal session keys and message
@@ -90,9 +86,9 @@ curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   https://api.cloudflare.com/client/v4/accounts/<account>/workers/durable_objects/namespaces
 ```
 
-### Custom domains (3, hand-attached)
+### Custom domains (1, hand-attached)
 
-`mcp.xing.works`, `gws-mcp.xing.works`, `freeagent-mcp.xing.works` on the
+`mcp.xing.works` on the
 `xing.works` zone, attached once via the Workers Domains API (not via
 wrangler routes — the deploy token deliberately has no zone permissions).
 Deleting the Worker detaches the domain; the DNS record is managed by
@@ -112,9 +108,6 @@ live only inside the Worker and die with it. Current names:
 - `gateway-mcp`: `GWS_CLIENT_ID`, `GWS_CLIENT_SECRET`, `ALLOWED_EMAILS`,
   `FREEAGENT_CLIENT_ID`, `FREEAGENT_CLIENT_SECRET`, `ALLOWED_COMPANY`,
   `VAULT_KEY`, `COOKIE_SECRET`, `FILES_URL_KEY`
-- `gws-mcp`: `GWS_CLIENT_ID`, `GWS_CLIENT_SECRET`, `ALLOWED_EMAILS`
-- `freeagent-mcp`: `FREEAGENT_CLIENT_ID`, `FREEAGENT_CLIENT_SECRET`,
-  `ALLOWED_COMPANY`
 - `whatsapp-bridge`: none. It has no upstream OAuth and no HTTP surface; the
   WhatsApp session lives in its Durable Object and nowhere else.
 
@@ -206,9 +199,9 @@ The Desktop client is why a new one was needed at all: Google refuses
 `https://` redirect URIs on Desktop clients, so a hosted Worker cannot use
 it. The project has no API keys and no service accounts.
 
-`gws-mcp` redirect URIs currently list **both**
-`https://gws-mcp.xing.works/callback` and `https://mcp.xing.works/callback`;
-drop the first when `gws-mcp` retires. Its id/secret are the `mcp_client_id`
+The client is named after a Worker retired on 2026-12-25. Its live redirect URI
+is `https://mcp.xing.works/callback`; `https://gws-mcp.xing.works/callback` is a
+leftover to remove. Its id/secret are the `mcp_client_id`
 / `mcp_client_secret` fields in 1Password. Deleting this client breaks the
 gateway's identity sign-in *and* its Google account linking — it is the
 single Google credential the gateway has.
@@ -256,16 +249,14 @@ deleting.**
 | `Freeagent CLI` | 2013-05-05 | The `freeagent` CLI — **leave alone** |
 
 Separate apps were the point: revoking the hosted path cannot disturb the
-CLI. `freeagent-mcp`'s redirect URIs list both
-`https://freeagent-mcp.xing.works/callback` and
-`https://mcp.xing.works/callback`; drop the first when `freeagent-mcp`
-retires. Its OAuth identifier and secret are the `mcp_client_id` /
+CLI. `freeagent-mcp` is named after a Worker retired on 2026-12-25. Its live
+redirect URI is `https://mcp.xing.works/callback`;
+`https://freeagent-mcp.xing.works/callback` is a leftover to remove. Its OAuth identifier and secret are the `mcp_client_id` /
 `mcp_client_secret` fields in 1Password.
 
 The app page also manages secrets directly — "Generate new secret" adds one
 and each row has its own **Revoke**. Rolling a secret there means
-re-running `op-cf-secrets.sh` for both `gateway` and `freeagent` after
-pasting the new value into 1Password.
+re-running `op-cf-secrets.sh gateway` after pasting the new value into 1Password.
 
 ### Per-company approval
 
@@ -346,10 +337,10 @@ Reverse of creation, so nothing is orphaned:
    apps (signed in as that account), and FreeAgent → Settings → Approved
    Applications. FreeAgent's has no API equivalent; it is this click or
    nothing.
-3. **Workers** — `wrangler delete` each of the three. Takes the Durable
+3. **Workers** — `wrangler delete` both. Takes the Durable
    Objects (including the vault and its encrypted tokens) and detaches the
    custom domains.
-4. **KV namespaces** — delete all three explicitly; they survive step 3.
+4. **KV namespace** — delete it explicitly; it survives step 3.
 5. **Custom domains** — verify none are orphaned; delete any that are.
 6. **Upstream OAuth apps** — delete the **Web** client `gws-mcp` (not the
    Desktop `GWS`) and the FreeAgent app `freeagent-mcp` (not `Freeagent
@@ -366,12 +357,9 @@ Reverse of creation, so nothing is orphaned:
 9. **1Password** — delete the `mcp-gateway` item and only the `mcp_*` fields
    listed above. Leave the CLI fields alone.
 
-Partial teardown (retiring just `gws-mcp` and `freeagent-mcp` once the
-gateway has proven itself) is steps 1, 3, 4 for those two workers, plus
-trimming the `gws-mcp.xing.works` and `freeagent-mcp.xing.works` redirect
-URIs from the two upstream apps — **keeping the apps, their secrets, and
-every user consent**, since the gateway authenticates through exactly the
-same `gws-mcp` client and `freeagent-mcp` app. Skip step 2 entirely there:
-revoking consent would knock the gateway's own linked accounts offline.
-Also drop the retired workers' entries from
-[`secrets.manifest.json`](../tools/mcp-workers/secrets.manifest.json).
+## Retired
+
+`gws-mcp` and `freeagent-mcp`, the standalone Workers that came before the
+gateway, were deleted on 2026-12-25 with their KV namespaces and custom domains.
+The upstream OAuth client and app that share their names are **still in use**:
+the gateway authenticates through them.
