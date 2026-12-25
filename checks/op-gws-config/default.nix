@@ -9,15 +9,10 @@ let
     accountNotes = { probe = "probe note"; };
     defaultAccount = "probe";
   };
-
-  configuredFreeagent = inputs.self.packages.${stdenv.hostPlatform.system}.op-freeagent.withConfig {
-    item = "probe-freeagent-item";
-  };
 in
 pkgs.runCommand "check-op-gws-config" { } ''
   grep -q 'OP_GWS_ITEMS:=probe=probe-item' ${configured}/bin/op-gws
   grep -q 'OP_GWS_ACCOUNT_NOTES:=probe=probe note' ${configured}/bin/op-gws
   grep -q 'OP_GWS_DEFAULT_ACCOUNT:=probe' ${configured}/bin/op-gws
-  grep -q 'OP_FREEAGENT_ITEM:=probe-freeagent-item' ${configuredFreeagent}/bin/op-freeagent
   touch "$out"
 ''

@@ -10,15 +10,15 @@ common caller is a program, so machine-readable is the unmarked case and prettin
 the opt-in.
 
 ```
-$ freeagent bills list            # compact JSON
-$ freeagent bills list --human    # indented JSON
+$ <tool> items list            # compact JSON
+$ <tool> items list --human    # indented JSON
 ```
 
 Note what `--human` does *not* mean: it is not a table, not prose. An agent that
 accidentally passes it still gets parseable output.
 
 **stdout carries data; stderr carries everything else.** Progress, warnings, and
-prompts go to stderr so `$(...)` stays clean. `tools/op-oauth2c` is the reference here.
+prompts go to stderr so `$(...)` stays clean. `tools/op-gws` is the reference here.
 
 ## Errors
 
