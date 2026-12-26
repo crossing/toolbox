@@ -135,7 +135,7 @@ describe("a call Google holds", () => {
   it("is stored encrypted", async () => {
     const { id } = await ask();
     const { ciphertext } = store.getApproval(id)!;
-    for (const secret of ["e1", "Dentist", "opaque-state"]) expect(ciphertext).not.toContain(secret);
+    for (const secret of ["delete_event", "Dentist", "opaque-state"]) expect(ciphertext).not.toContain(secret);
   });
 
   it("stops a tool made of several calls, because it throws", async () => {
