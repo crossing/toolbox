@@ -8,8 +8,8 @@
 // linked-account namespace ("google") — a single Google link covers both,
 // because one upstream grant carries both services' scopes. Services on
 // Google's MCP servers use "google-mcp" instead: the same person's account,
-// but a grant to a different OAuth client, so it is linked separately. Drive
-// can go either way, account by account (googleroute.ts).
+// but a grant to a different OAuth client, so it is linked separately. Gmail
+// and Drive can go either way, account by account (googleroute.ts).
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -24,6 +24,7 @@ import type { StagingArea } from "./files/staging";
 import type { TransitCache } from "./files/transit";
 import { registerFreeagentReadTools, registerFreeagentWriteTools } from "./freeagent";
 import type { FreeAgentClient } from "./freeagentapi";
+import type { GmailClient } from "./gmailmcp";
 import { registerGmailReadTools, registerGmailWriteTools } from "./gmail";
 import { registerRelayTools } from "./relay";
 import type { GoogleClient } from "./googleapi";
@@ -51,7 +52,8 @@ export interface GatewayToolContext {
   canWrite: boolean;
   googleClient(service: string, account?: string): Promise<GoogleClient>;
   googleMcpClient(service: string, account?: string): Promise<GoogleMcpClient>;
-  /** Drive over whichever way the account is reached (googleroute.ts). */
+  /** Gmail and Drive over whichever way the account is reached (googleroute.ts). */
+  gmailClient(account?: string): Promise<GmailClient>;
   driveClient(account?: string): Promise<DriveClient>;
   freeagentClient(): Promise<FreeAgentClient>;
   whatsappBridge(): Promise<WhatsAppBridgeApi>;
@@ -176,7 +178,7 @@ const gmailService: ServiceDef = {
   defaultEnabled: true,
   accountService: GOOGLE_ACCOUNT_SERVICE,
   registerRead(server, ctx) {
-    registerGmailReadTools(server, (account) => ctx.googleClient("gmail", account));
+    registerGmailReadTools(server, (account) => ctx.gmailClient(account));
   },
   registerWrite(server, ctx) {
     // The Drive resolver is for gmail_create_draft's server-side attachment
@@ -184,7 +186,7 @@ const gmailService: ServiceDef = {
     // Drive switched off still drafts — it just cannot attach from Drive.
     registerGmailWriteTools(
       auditedServer(server, ctx),
-      (account) => ctx.googleClient("gmail", account),
+      (account) => ctx.gmailClient(account),
       (account) => ctx.driveClient(account),
     );
   },
@@ -206,7 +208,7 @@ const driveService: ServiceDef = {
     // Each resolver still asserts its own service is enabled, so with Gmail or
     // WhatsApp switched off the relay fails closed rather than half-working.
     registerRelayTools(audited, {
-      gmail: (account) => ctx.googleClient("gmail", account),
+      gmail: (account) => ctx.gmailClient(account),
       drive: (account) => ctx.driveClient(account),
       whatsapp: () => ctx.whatsappBridge(),
       staging: () => ctx.staging(),

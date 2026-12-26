@@ -33,16 +33,16 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { DriveClient } from "./drivemcp";
+import type { GmailClient } from "./gmailmcp";
 import { partialFileContext, type FileContext } from "./files/sources";
 import { transfer, type TransferResult } from "./files/transfer";
-import type { GoogleClient } from "./googleapi";
 import { ACCOUNT_PARAM, run, WRITE } from "./toolutil";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 
 const DEPRECATED = "Deprecated: prefer file_transfer. ";
 
 export interface RelayClients {
-  gmail(account?: string): Promise<GoogleClient>;
+  gmail(account?: string): Promise<GmailClient>;
   drive(account?: string): Promise<DriveClient>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
   /** Staging, so parent_id "_Transit" works as it does in file_transfer. */

@@ -24,6 +24,7 @@ const MISSING_CLIENT_CAPABILITY = -32021;
 export const GOOGLE_MCP_SERVERS = {
   calendar: { url: "https://calendarmcp.googleapis.com/mcp/v1", title: "Google Calendar" },
   drive: { url: "https://drivemcp.googleapis.com/mcp/v1", title: "Google Drive" },
+  gmail: { url: "https://gmailmcp.googleapis.com/mcp/v1", title: "Gmail" },
 } as const;
 
 export type GoogleMcpServer = keyof typeof GOOGLE_MCP_SERVERS;
