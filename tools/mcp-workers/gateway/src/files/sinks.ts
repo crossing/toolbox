@@ -18,8 +18,10 @@
 
 import { DRIVE, FILE_FIELDS } from "../drive";
 import { DriveMcp, uploadBytes, type DriveClient } from "../drivemcp";
+import { GmailMcp, type GmailClient } from "../gmailmcp";
 import { draftAttachRoom, loadDraftForAttach, saveDraftWithAttachment, type DraftForAttach } from "../gmail";
 import { FREEAGENT_BASE_URL, FreeAgentApiError, sanitizeFreeagent } from "../freeagentapi";
+import type { GoogleClient } from "../googleapi";
 import { bytesToBase64 } from "../mime";
 import { formatRef } from "./refs";
 import { bridgeFailure, bytesStream, type FileContext } from "./sources";
@@ -195,13 +197,24 @@ class GmailDraftSink implements Sink {
     private ctx: FileContext,
   ) {}
 
-  private load(): Promise<DraftForAttach> {
-    return (this.draft ??= this.ctx.gmail(this.ref.account).then((gmail) => loadDraftForAttach(gmail, this.ref.draftId)));
+  private client?: Promise<GmailClient>;
+
+  private gmail(): Promise<GmailClient> {
+    return (this.client ??= this.ctx.gmail(this.ref.account));
+  }
+
+  private load(gmail: GoogleClient): Promise<DraftForAttach> {
+    return (this.draft ??= loadDraftForAttach(gmail, this.ref.draftId));
   }
 
   /** The draft's own size narrows the cap; refused before the source is opened. */
   async precheck(meta: FileMeta): Promise<void> {
-    const room = draftAttachRoom(await this.load());
+    const gmail = await this.gmail();
+    if (gmail instanceof GmailMcp) {
+      enforceCap(meta.size, "googleMcp", `"${meta.name}"`);
+      return gmail.assertNoAttachments(this.ref.draftId);
+    }
+    const room = draftAttachRoom(await this.load(gmail));
     if (meta.size > room) {
       throw new FileError(
         413,
@@ -212,7 +225,7 @@ class GmailDraftSink implements Sink {
   }
 
   async put(meta: FileMeta, body: SinkBody): Promise<SinkResult> {
-    const gmail = await this.ctx.gmail(this.ref.account);
+    const gmail = await this.gmail();
     try {
       await this.precheck(meta);
     } catch (err) {
@@ -220,7 +233,13 @@ class GmailDraftSink implements Sink {
       if (!(body instanceof Uint8Array)) await body.cancel();
       throw err;
     }
-    const draft = await this.load();
+    if (gmail instanceof GmailMcp) {
+      const bytes = await readAll(body, "googleMcp", `"${meta.name}"`);
+      const attachment = { filename: meta.name, mimeType: meta.mimeType, base64: bytesToBase64(bytes) };
+      const result = await gmail.updateDraft(this.ref.draftId, { attachments: [attachment] });
+      return { name: meta.name, size: bytes.byteLength, result };
+    }
+    const draft = await this.load(gmail);
     const bytes = await readAll(body, this.cap, `"${meta.name}"`);
     const { result, messageBytes } = await saveDraftWithAttachment(gmail, this.ref.draftId, draft, {
       filename: meta.name,

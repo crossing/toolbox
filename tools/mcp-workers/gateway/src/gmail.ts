@@ -7,8 +7,10 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { fetchDriveAttachment, multipartBody } from "./drive";
 import type { DriveClient, GetDriveClient } from "./drivemcp";
+import { FILE_CAPS } from "./files/types";
 import { partialFileContext } from "./files/sources";
 import { transfer } from "./files/transfer";
+import { GmailMcp, KEEP_NONE, notOverMcp, plainAddresses, type DraftFields, type GmailClient } from "./gmailmcp";
 import { GoogleApiError, type GoogleClient } from "./googleapi";
 import {
   addAttachmentToMessage,
@@ -46,7 +48,7 @@ const ATTACHMENT_BYTE_CAP = 1_000_000;
 
 // Resolves (optional account label) → an authenticated client; the resolver
 // also enforces service enablement, so every tool call fails closed.
-export type GetClient = (account?: string) => Promise<GoogleClient>;
+export type GetClient = (account?: string) => Promise<GmailClient>;
 
 // ---- pure helpers (unit-tested) ----
 
@@ -157,6 +159,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     async ({ query, max_results, account }) =>
       run(async () => {
         const client = await getClient(account);
+        if (client instanceof GmailMcp) return client.search(query, max_results ?? 10);
         const list = (await client.getJson(`${GMAIL}/messages`, {
           q: query,
           maxResults: max_results ?? 10,
@@ -182,6 +185,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     async ({ message_id, account }) =>
       run(async () => {
         const client = await getClient(account);
+        if (client instanceof GmailMcp) return client.message(message_id);
         const msg = (await client.getJson(`${GMAIL}/messages/${message_id}`, { format: "full" })) as GmailMessage;
         return summarize(msg, true);
       }),
@@ -197,6 +201,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     async ({ thread_id, account }) =>
       run(async () => {
         const client = await getClient(account);
+        if (client instanceof GmailMcp) return client.thread(thread_id);
         const thread = (await client.getJson(`${GMAIL}/threads/${thread_id}`, { format: "full" })) as {
           id?: string;
           messages?: GmailMessage[];
@@ -212,7 +217,11 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
       inputSchema: z.object({ account: ACCOUNT_PARAM }),
       annotations: READ_ONLY,
     },
-    async ({ account }) => run(async () => (await getClient(account)).getJson(`${GMAIL}/labels`)),
+    async ({ account }) =>
+      run(async () => {
+        const client = await getClient(account);
+        return client instanceof GmailMcp ? client.labels() : client.getJson(`${GMAIL}/labels`);
+      }),
   );
 
   server.registerTool(
@@ -226,7 +235,11 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
       annotations: READ_ONLY,
     },
     async ({ max_results, account }) =>
-      run(async () => (await getClient(account)).getJson(`${GMAIL}/drafts`, { maxResults: max_results ?? 20 })),
+      run(async () => {
+        const client = await getClient(account);
+        const max = max_results ?? 20;
+        return client instanceof GmailMcp ? client.drafts(max) : client.getJson(`${GMAIL}/drafts`, { maxResults: max });
+      }),
   );
 
   server.registerTool(
@@ -240,6 +253,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     async ({ message_id, attachment_id, account }) =>
       run(async () => {
         const client = await getClient(account);
+        if (client instanceof GmailMcp) throw notOverMcp("download an attachment");
         const att = (await client.getJson(`${GMAIL}/messages/${message_id}/attachments/${attachment_id}`)) as {
           size?: number;
           data?: string;
@@ -440,6 +454,78 @@ async function buildAttachments(
   return { built, totalBytes };
 }
 
+// ---- drafts over Google's MCP server ----
+
+/** Attachments travel inside one JSON message there, so the server's bound applies as well as Gmail's. */
+const MCP_ATTACHMENT_BUDGET = Math.min(TOTAL_ATTACHMENT_BYTE_CAP, FILE_CAPS.googleMcp);
+
+type BuildAttachments = (budget: number) => ReturnType<typeof buildAttachments>;
+
+async function attachmentsForMcp(build: BuildAttachments) {
+  const { built, totalBytes } = await build(MCP_ATTACHMENT_BUDGET);
+  if (totalBytes > MCP_ATTACHMENT_BUDGET) {
+    throw new GoogleApiError(
+      413,
+      `attachments total about ${Math.round(totalBytes / 1024 / 1024)} MB; this account is reached through Google's MCP server, ` +
+        `where the gateway takes up to ${Math.round(MCP_ATTACHMENT_BUDGET / 1024 / 1024)} MB. Send a Drive link in the body instead.`,
+    );
+  }
+  return { built, totalBytes, shown: built.map((a) => ({ filename: a.filename, mimeType: a.mimeType })) };
+}
+
+async function createDraftOverMcp(
+  client: GmailMcp,
+  opts: { fields: DraftFields; threadId?: string; replyTo?: string; attachments: BuildAttachments },
+) {
+  const { fields, threadId, replyTo } = opts;
+  if (threadId && !replyTo) {
+    throw new GoogleApiError(400, "this account is reached through Google's MCP server, which files a draft in a thread only as a reply: pass in_reply_to_message_id");
+  }
+  if (replyTo) {
+    const parent = await client.parent(replyTo);
+    if (threadId && parent.threadId && threadId !== parent.threadId) {
+      throw new GoogleApiError(400, `thread_id "${threadId}" is not the thread of in_reply_to_message_id "${replyTo}" (that message is in thread "${parent.threadId}"). Pass one or the other.`);
+    }
+    fields.subject ??= deriveReplySubject(parent.subject);
+  }
+  if (fields.subject === undefined) throw new GoogleApiError(400, "subject is required unless in_reply_to_message_id is given");
+  const { built, totalBytes, shown } = await attachmentsForMcp(opts.attachments);
+  const draft = await client.createDraft({ ...fields, attachments: built, ...(replyTo && { replyToMessageId: replyTo }) });
+  return { ...draft, threadId: draft.message.threadId, attachments: shown, attachmentBytes: totalBytes };
+}
+
+async function updateDraftOverMcp(
+  client: GmailMcp,
+  draftId: string,
+  opts: {
+    fields: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string };
+    remove: string[];
+    attachments: BuildAttachments;
+  },
+) {
+  const given = Object.entries(opts.fields).filter(([, value]) => value !== undefined) as [keyof typeof opts.fields, string][];
+  const emptied = given.filter(([, value]) => value.trim() === "").map(([name]) => name);
+  // The server reads an empty value as "leave it", so this would report a change it did not make.
+  if (emptied.length > 0) throw notOverMcp(`empty a draft's ${emptied.join(" or ")}`);
+  const replaceAll = opts.remove.length === 1 && opts.remove[0] === KEEP_NONE;
+  if (opts.remove.length > 0 && !replaceAll) {
+    throw notOverMcp(`remove one attachment from a draft and keep the others (remove_attachments ["${KEEP_NONE}"] drops them all, and what you add in the same call is then all it has)`);
+  }
+  const fields: DraftFields = Object.fromEntries(
+    given.map(([name, value]) => [name, name === "subject" || name === "body" ? value : plainAddresses(value)]),
+  );
+  if (!replaceAll) await client.assertNoAttachments(draftId);
+  const { built, shown } = await attachmentsForMcp(opts.attachments);
+  const draft = await client.updateDraft(draftId, { ...fields, attachments: built });
+  return {
+    ...draft,
+    threadId: draft.message.threadId,
+    updated: given.map(([name]) => name),
+    removedAttachments: replaceAll ? [KEEP_NONE] : [],
+    addedAttachments: shown,
+  };
+}
+
 export function registerGmailWriteTools(
   server: McpServer,
   getClient: GetClient,
@@ -495,6 +581,25 @@ export function registerGmailWriteTools(
     }) =>
       run(async () => {
         const client = await getClient(account);
+        const inline = attachments ?? [];
+        const fromDrive = drive_attachments ?? [];
+        if (inline.length + fromDrive.length > MAX_ATTACHMENTS) {
+          throw new GoogleApiError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
+        }
+        if (client instanceof GmailMcp) {
+          return createDraftOverMcp(client, {
+            fields: { to: plainAddresses(to), ...(cc && { cc: plainAddresses(cc) }), ...(bcc && { bcc: plainAddresses(bcc) }), subject, body },
+            threadId: thread_id,
+            replyTo: in_reply_to_message_id,
+            attachments: (budget) =>
+              buildAttachments(inline, fromDrive, {
+                getDrive: () => getDriveClient(drive_account),
+                driveAccount: drive_account,
+                budget,
+                driveParam: "drive_attachments",
+              }),
+          });
+        }
 
         // Threading first: a bad parent id must fail before anything is
         // created, so a mistake never leaves a half-formed draft behind.
@@ -522,12 +627,6 @@ export function registerGmailWriteTools(
         }
         if (resolvedSubject === undefined) {
           throw new GoogleApiError(400, "subject is required unless in_reply_to_message_id is given");
-        }
-
-        const inline = attachments ?? [];
-        const fromDrive = drive_attachments ?? [];
-        if (inline.length + fromDrive.length > MAX_ATTACHMENTS) {
-          throw new GoogleApiError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
         }
 
         const { built, totalBytes } = await buildAttachments(inline, fromDrive, {
@@ -692,6 +791,19 @@ export function registerGmailWriteTools(
         }
 
         const client = await getClient(account);
+        if (client instanceof GmailMcp) {
+          return updateDraftOverMcp(client, draft_id, {
+            fields: { to, cc, bcc, subject, body },
+            remove: toRemove,
+            attachments: (budget) =>
+              buildAttachments(inline, fromDrive, {
+                getDrive: () => getDriveClient(drive_account),
+                driveAccount: drive_account,
+                budget,
+                driveParam: "add_drive_attachments",
+              }),
+          });
+        }
         const draft = await loadDraftForAttach(client, draft_id);
         let message = bytesToLatin1(draft.existing);
         if (edits.length > 0) message = setMessageHeaders(message, edits);
@@ -759,8 +871,10 @@ export function registerGmailWriteTools(
     async ({ draft_id, confirm, account }) => {
       if (confirm !== true) return needsConfirm();
       return run(async () => {
+        const client = await getClient(account);
+        if (client instanceof GmailMcp) throw notOverMcp("delete a draft");
         try {
-          await (await getClient(account)).delete(`${GMAIL}/drafts/${draft_id}`);
+          await client.delete(`${GMAIL}/drafts/${draft_id}`);
         } catch (err) {
           if (err instanceof GoogleApiError && err.status === 404) {
             // Gmail's bare 404 hides the two usual mistakes: a message id, or
@@ -791,12 +905,14 @@ export function registerGmailWriteTools(
       annotations: WRITE,
     },
     async ({ message_id, add_label_ids, remove_label_ids, account }) =>
-      run(async () =>
-        (await getClient(account)).sendJson("POST", `${GMAIL}/messages/${message_id}/modify`, {
+      run(async () => {
+        const client = await getClient(account);
+        if (client instanceof GmailMcp) return client.modifyLabels(message_id, add_label_ids ?? [], remove_label_ids ?? []);
+        return client.sendJson("POST", `${GMAIL}/messages/${message_id}/modify`, {
           addLabelIds: add_label_ids ?? [],
           removeLabelIds: remove_label_ids ?? [],
-        }),
-      ),
+        });
+      }),
   );
 
   server.registerTool(
@@ -807,7 +923,10 @@ export function registerGmailWriteTools(
       annotations: WRITE,
     },
     async ({ name, account }) =>
-      run(async () => (await getClient(account)).sendJson("POST", `${GMAIL}/labels`, { name })),
+      run(async () => {
+        const client = await getClient(account);
+        return client instanceof GmailMcp ? client.createLabel(name) : client.sendJson("POST", `${GMAIL}/labels`, { name });
+      }),
   );
 
   server.registerTool(
@@ -818,7 +937,10 @@ export function registerGmailWriteTools(
       annotations: WRITE,
     },
     async ({ label_id, name, account }) =>
-      run(async () => (await getClient(account)).sendJson("PATCH", `${GMAIL}/labels/${label_id}`, { name })),
+      run(async () => {
+        const client = await getClient(account);
+        return client instanceof GmailMcp ? client.renameLabel(label_id, name) : client.sendJson("PATCH", `${GMAIL}/labels/${label_id}`, { name });
+      }),
   );
 
   server.registerTool(
@@ -831,7 +953,9 @@ export function registerGmailWriteTools(
     async ({ label_id, confirm, account }) => {
       if (confirm !== true) return needsConfirm();
       return run(async () => {
-        await (await getClient(account)).delete(`${GMAIL}/labels/${label_id}`);
+        const client = await getClient(account);
+        if (client instanceof GmailMcp) throw notOverMcp("delete a label");
+        await client.delete(`${GMAIL}/labels/${label_id}`);
         return { deleted: label_id };
       });
     },
@@ -846,7 +970,11 @@ export function registerGmailWriteTools(
       inputSchema: z.object({ account: ACCOUNT_PARAM }),
       annotations: READ_ONLY,
     },
-    async ({ account }) => run(async () => (await getClient(account)).getJson(`${GMAIL}/settings/filters`)),
+    async ({ account }) =>
+      run(async () => {
+        const client = await getClient(account);
+        return client instanceof GmailMcp ? client.filters() : client.getJson(`${GMAIL}/settings/filters`);
+      }),
   );
 
   server.registerTool(
@@ -866,12 +994,13 @@ export function registerGmailWriteTools(
       annotations: WRITE,
     },
     async ({ from, to, subject, query, add_label_ids, remove_label_ids, account }) =>
-      run(async () =>
-        (await getClient(account)).sendJson("POST", `${GMAIL}/settings/filters`, {
-          criteria: { from, to, subject, query },
-          action: { addLabelIds: add_label_ids ?? [], removeLabelIds: remove_label_ids ?? [] },
-        }),
-      ),
+      run(async () => {
+        const client = await getClient(account);
+        const criteria = { from, to, subject, query };
+        const [add, remove] = [add_label_ids ?? [], remove_label_ids ?? []];
+        if (client instanceof GmailMcp) return client.createFilter(criteria, { add, remove });
+        return client.sendJson("POST", `${GMAIL}/settings/filters`, { criteria, action: { addLabelIds: add, removeLabelIds: remove } });
+      }),
   );
 
   server.registerTool(
@@ -884,7 +1013,9 @@ export function registerGmailWriteTools(
     async ({ filter_id, confirm, account }) => {
       if (confirm !== true) return needsConfirm();
       return run(async () => {
-        await (await getClient(account)).delete(`${GMAIL}/settings/filters/${filter_id}`);
+        const client = await getClient(account);
+        if (client instanceof GmailMcp) throw notOverMcp("delete a filter");
+        await client.delete(`${GMAIL}/settings/filters/${filter_id}`);
         return { deleted: filter_id };
       });
     },

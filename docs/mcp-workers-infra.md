@@ -244,19 +244,21 @@ gateway's identity sign-in *and* its Gmail and Drive account linking.
 
 From 2027-02-01 Google's terms require agents to reach a consumer account
 through Google's MCP servers. The gateway does that for its clients: the
-`calendar_*` tools, and the Drive ones for accounts switched over (below), call
-Google's servers with grants from a second OAuth client, stored in the vault
-under the `google-mcp` namespace. The existing client keeps sign-in, Gmail, and
-Drive for the other accounts.
+`calendar_*` tools, and the Gmail and Drive ones for accounts switched over
+(below), call Google's servers with grants from a second OAuth client, stored in
+the vault under the `google-mcp` namespace. The existing client keeps sign-in,
+and Gmail and Drive for the other accounts.
 
 It sits in a separate Google Cloud project so that revoking one client's grant
 cannot take the other's with it. Setting it up:
 
 1. Enable `calendar-json.googleapis.com`, `calendarmcp.googleapis.com`,
-   `drive.googleapis.com` and `drivemcp.googleapis.com`.
+   `drive.googleapis.com`, `drivemcp.googleapis.com`, `gmail.googleapis.com` and
+   `gmailmcp.googleapis.com`.
 2. Consent screen: External, published to production, for the reason below.
 3. Scopes: `calendar.calendarlist.readonly`, `calendar.events.freebusy`,
-   `calendar.events.readonly`, `calendar.events`, `drive.readonly`, `drive`.
+   `calendar.events.readonly`, `calendar.events`, `drive.readonly`, `drive`,
+   `gmail.readonly`, `gmail.compose`, `gmail.modify`, `gmail.settings.basic`.
 4. A Web application client, marked as used by an AI-powered agent, with
    redirect URI `https://mcp.xing.works/callback`.
 5. Put its id and secret in 1Password, add both names to
@@ -268,17 +270,18 @@ Without the two secrets the link button is not shown and nothing else changes.
 Google makes the account's owner approve some actions: deletes always, and
 usually anything that reaches other people. Those wait on `/manage/approvals`.
 
-### Drive: REST or Google's MCP server
+### Gmail and Drive: REST or Google's MCP server
 
-Drive stays on REST until an account is switched. Under **Services** on
-`/manage`, the Google Drive row has a button for each account linked through
-both clients: **Use Google's MCP server**, and **Go back to REST** to undo it.
-An account linked before Drive's scopes were added has to be linked again first.
+Both stay on REST until an account is switched, one service at a time. Under
+**Services** on `/manage`, each of the two has a button for every account linked
+through both clients: **Use Google's MCP server**, and **Go back to REST** to undo it.
+An account linked before that service's scopes were added has to be linked again
+first.
 A switched account whose MCP link is removed gives an error; it does not
 quietly return to REST. An account linked only through the MCP client needs no
 switch.
 
-The tools keep their names, arguments and results. Over the MCP server:
+The tools keep their names, arguments and results. Drive over the MCP server:
 
 - a file can be at most 10 MB in either direction (`googleMcp` in
   `gateway/src/files/types.ts`). That is the gateway's own bound, not a
@@ -290,6 +293,22 @@ The tools keep their names, arguments and results. Over the MCP server:
   read back and compared;
 - trashing always waits for approval, so the old `_Transit` folder is no longer
   swept. Empty it by hand.
+
+Gmail over the MCP server:
+
+- attachments on received mail cannot be downloaded;
+- drafts, labels and filters cannot be deleted, and Trash and Spam cannot be set
+  as labels. The tools say so and change nothing;
+- an update drops every attachment a draft has unless they are all sent again,
+  and the server does not list them. So a draft that has any is left alone
+  unless `gmail_update_draft` is called with `remove_attachments: ["*"]` and the
+  files it should end up with;
+- a draft joins a thread only as a reply to a message in it, and Google adds the
+  quoted original itself. Recipients' display names are dropped;
+- `gmail_search` finds threads and shows up to 5 messages of each, not all of
+  which need match. Google may leave results out; `omittedContent` says so;
+- nothing states which address a draft is sent from. Check it before relying on
+  a "send mail as" default.
 
 ### Consent screen (Google Auth Platform)
 

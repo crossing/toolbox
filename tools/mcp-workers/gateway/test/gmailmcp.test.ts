@@ -1,0 +1,319 @@
+// Gmail over Google's MCP server. What matters most is what it must not do:
+// drop a draft's attachments, or report a change the server ignored.
+//
+// GOOGLE_TOOLS is the argument list Google's server published on 2026-12-26;
+// the fake server below refuses anything else.
+
+import { describe, expect, it } from "vitest";
+import { transfer } from "../src/files/transfer";
+import { FILE_CAPS } from "../src/files/types";
+import { registerGmailReadTools, registerGmailWriteTools } from "../src/gmail";
+import { GmailMcp, plainAddresses } from "../src/gmailmcp";
+import { ApprovalPendingError, GoogleMcpError } from "../src/googlemcp";
+import { bytes, fakeContext } from "./files-fake";
+
+type Args = Record<string, unknown>;
+
+const GOOGLE_TOOLS: Record<string, { required: string[]; properties: string[] }> = {
+  create_draft: { required: [], properties: ["attachments","bcc","body","cc","htmlBody","includeSignature","replyToMessageId","subject","to"] },
+  update_draft: { required: ["draftId"], properties: ["attachments","bcc","body","cc","draftId","htmlBody","subject","to"] },
+  forward: { required: ["messageId"], properties: ["attachments","bcc","cc","forwardText","htmlBody","includeSignature","messageId","to"] },
+  list_drafts: { required: [], properties: ["pageSize","pageToken","query","view"] },
+  get_draft: { required: ["draftId"], properties: ["draftId","messageFormat"] },
+  get_thread: { required: ["threadId"], properties: ["messageFormat","threadId"] },
+  get_message: { required: ["messageId"], properties: ["messageFormat","messageId"] },
+  search_threads: { required: [], properties: ["includeTrash","pageSize","pageToken","query","view"] },
+  list_labels: { required: [], properties: [] },
+  update_message_labels: { required: ["messageId"], properties: ["addLabelIds","messageId","removeLabelIds"] },
+  create_label: { required: ["displayName"], properties: ["autoCreateParentLabels","color","colorPreset","displayName","labelListVisibility","messageListVisibility"] },
+  create_filter: { required: ["criteria","action"], properties: ["action","criteria"] },
+  update_label: { required: ["labelId"], properties: ["color","colorPreset","displayName","labelId","labelListVisibility","messageListVisibility"] },
+  list_filters: { required: [], properties: ["pageSize","pageToken"] },
+};
+
+const MESSAGE = {
+  id: "FAKE-m1",
+  threadId: "FAKE-t1",
+  sender: "ann@example.test",
+  toRecipients: ["owner@example.test", "bo@example.test"],
+  ccRecipients: ["cy@example.test"],
+  addressDisplayNames: [{ emailAddress: "ann@example.test", displayName: "Ann" }],
+  subject: "Contract",
+  date: "2027-03-04T10:00:00Z",
+  labelIds: ["INBOX"],
+  snippet: "See",
+  plaintextBody: "See attached",
+  htmlBody: "<p>See attached</p>",
+  attachments: [{ id: "FAKE-a1", filename: "c.pdf", mimeType: "application/pdf", partId: "1" }],
+};
+const DRAFT = { id: "FAKE-d1", messageId: "FAKE-dm1", threadId: "FAKE-t1", viewUrl: "https://mail.example.test/d1" };
+const refuse = (message: string) => () => {
+  throw new GoogleMcpError(message);
+};
+
+function server(override: Record<string, (args: Args) => unknown> = {}) {
+  const calls: { name: string; args: Args }[] = [];
+  const tools: Record<string, (args: Args) => unknown> = {
+    get_message: () => MESSAGE,
+    get_draft: () => ({ ...DRAFT, raw: "RnJvbTog" }),
+    create_draft: () => DRAFT,
+    update_draft: () => DRAFT,
+    ...override,
+  };
+  const gmail = new GmailMcp({
+    async callTool(service: string, name: string, args: Args) {
+      expect(service).toBe("gmail");
+      const known = GOOGLE_TOOLS[name];
+      if (!known) throw new Error(`Google has no tool ${name}`);
+      expect(known.properties).toEqual(expect.arrayContaining(Object.keys(args)));
+      expect(Object.keys(args)).toEqual(expect.arrayContaining(known.required));
+      calls.push({ name, args });
+      return (tools[name] ?? (() => ({})))(args);
+    },
+  } as never);
+  type Handler = (args: Args) => Promise<{ content: { text: string }[]; isError?: boolean }>;
+  const handlers = new Map<string, Handler>();
+  const register = { registerTool: (name: string, _config: unknown, handler: Handler) => handlers.set(name, handler) };
+  registerGmailReadTools(register as never, async () => gmail);
+  registerGmailWriteTools(register as never, async () => gmail, refuse("no Drive here") as never);
+  const call = async (name: string, args: Args) => {
+    const result = await handlers.get(name)!(args);
+    const text = result.content[0]!.text;
+    return { isError: result.isError === true, text, body: result.isError ? undefined : JSON.parse(text) };
+  };
+  const sent = (name: string) => calls.filter((c) => c.name === name).map((c) => c.args);
+  return { gmail, calls, call, sent };
+}
+
+describe("plainAddresses", () => {
+  it.each([
+    ["a@example.test", ["a@example.test"]],
+    ["a@example.test, b@example.test", ["a@example.test", "b@example.test"]],
+    ["Ann <a@example.test>, b@example.test,", ["a@example.test", "b@example.test"]],
+    ['"Doe, Ann" <a@example.test>', ["a@example.test"]],
+    ["Björn <b@example.test>", ["b@example.test"]],
+  ])("%s", (list, addresses) => expect(plainAddresses(list)).toEqual(addresses));
+
+  it.each(["Ann", "Ann <>", "a@example.test b@example.test", "<a@example.test> Ann"])("refuses %s", (list) =>
+    expect(() => plainAddresses(list)).toThrow(/not an email address/),
+  );
+});
+
+describe("reading", () => {
+  it("a message has the fields the tool has always returned", async () => {
+    const { body } = await server().call("gmail_get_message", { message_id: "FAKE-m1" });
+    expect(body).toEqual({
+      id: "FAKE-m1",
+      threadId: "FAKE-t1",
+      from: "Ann <ann@example.test>",
+      to: "owner@example.test, bo@example.test",
+      cc: "cy@example.test",
+      subject: "Contract",
+      date: "2027-03-04T10:00:00Z",
+      labelIds: ["INBOX"],
+      snippet: "See",
+      body: "See attached",
+      bodyMimeType: "text/plain",
+      attachments: [{ filename: "c.pdf", mimeType: "application/pdf", attachmentId: "FAKE-a1" }],
+    });
+  });
+
+  it("falls back to an HTML body, and cuts a long one", async () => {
+    const { plaintextBody: _plain, ...htmlOnly } = MESSAGE;
+    const google = server({ get_message: () => ({ ...htmlOnly, htmlBody: "x".repeat(30_000) }) });
+    const { body } = await google.call("gmail_get_message", { message_id: "FAKE-m1" });
+    expect(body.bodyMimeType).toBe("text/html");
+    expect(body.body).toMatch(/^x{20000}\n…\[truncated\]$/);
+  });
+
+  it("search lists messages thread by thread, and passes on what Google left out", async () => {
+    const omittedContent = { omittedReasonCounts: [{ reason: "EXTERNAL", omittedCount: 2 }] };
+    const google = server({ search_threads: () => ({ threads: [{ id: "FAKE-t1", messages: [MESSAGE, { ...MESSAGE, id: "FAKE-m2" }] }], resultCountEstimate: 1, omittedContent }) });
+    const { body } = await google.call("gmail_search", { query: "from:ann", max_results: 5 });
+    expect(body.messages.map((m: { id: string; threadId: string }) => [m.id, m.threadId])).toEqual([["FAKE-m1", "FAKE-t1"], ["FAKE-m2", "FAKE-t1"]]);
+    expect(body).toMatchObject({ resultSizeEstimate: 1, omittedContent });
+    expect(google.sent("search_threads")).toEqual([{ query: "from:ann", pageSize: 5 }]);
+  });
+
+  it("nothing found is an empty list, not an error", async () => {
+    const google = server();
+    expect((await google.call("gmail_search", { query: "x" })).body.messages).toEqual([]);
+    expect((await google.call("gmail_list_labels", {})).body).toEqual({ labels: [] });
+    expect((await google.call("gmail_list_drafts", {})).body.drafts).toEqual([]);
+    expect((await google.call("gmail_list_filters", {})).body).toEqual({ filter: [] });
+  });
+
+  it("drafts come with their text, and point the way when read as messages", async () => {
+    const google = server({
+      list_drafts: () => ({ drafts: [{ ...DRAFT, toRecipients: ["a@example.test"], subject: "S", plaintextBody: "B" }] }),
+      get_message: refuse("Gmail: Requested entity was not found."),
+    });
+    const { body } = await google.call("gmail_list_drafts", {});
+    expect(body.drafts[0]).toMatchObject({ id: "FAKE-d1", message: { id: "FAKE-dm1", threadId: "FAKE-t1" }, to: "a@example.test", subject: "S", body: "B" });
+    expect((await google.call("gmail_get_message", { message_id: "FAKE-dm1" })).text).toContain("gmail_list_drafts");
+  });
+
+  it("reads every page of filters", async () => {
+    const google = server({ list_filters: (args) => (args.pageToken ? { filters: [{ id: "2" }] } : { filters: [{ id: "1" }], nextPageToken: "p" }) });
+    expect((await google.call("gmail_list_filters", {})).body).toEqual({ filter: [{ id: "1" }, { id: "2" }] });
+  });
+});
+
+describe("creating a draft", () => {
+  it("sends plain addresses and attachments, and answers as before", async () => {
+    const google = server();
+    const { body } = await google.call("gmail_create_draft", {
+      to: "Ann <a@example.test>",
+      subject: "S",
+      body: "B",
+      attachments: [{ filename: "a.pdf", mime_type: "application/pdf", base64: btoa("%PDF") }],
+    });
+    expect(google.sent("create_draft")).toEqual([
+      { to: ["a@example.test"], subject: "S", body: "B", attachments: [{ filename: "a.pdf", mimeType: "application/pdf", content: btoa("%PDF") }] },
+    ]);
+    expect(body).toMatchObject({ id: "FAKE-d1", message: { id: "FAKE-dm1" }, attachments: [{ filename: "a.pdf" }], attachmentBytes: 4 });
+  });
+
+  it("a reply takes its subject from the message it answers", async () => {
+    const google = server();
+    await google.call("gmail_create_draft", { to: "a@example.test", body: "B", in_reply_to_message_id: "FAKE-m1" });
+    expect(google.sent("create_draft")[0]).toMatchObject({ subject: "Re: Contract", replyToMessageId: "FAKE-m1" });
+  });
+
+  it.each([
+    ["a thread with no message to answer", { subject: "S", thread_id: "FAKE-t1" }, "in_reply_to_message_id"],
+    ["a thread the message is not in", { in_reply_to_message_id: "FAKE-m1", thread_id: "FAKE-t9" }, "is not the thread"],
+    ["no subject", {}, "subject is required"],
+    ["a recipient that is not an address", { to: "Ann", subject: "S" }, "not an email address"],
+  ])("refuses %s, creating nothing", async (_what, args, says) => {
+    const google = server();
+    const { isError, text } = await google.call("gmail_create_draft", { to: "a@example.test", body: "B", ...args });
+    expect(isError).toBe(true);
+    expect(text).toContain(says);
+    expect(google.sent("create_draft")).toEqual([]);
+  });
+});
+
+describe("changing a draft", () => {
+  const update = (google: ReturnType<typeof server>, args: Args) => google.call("gmail_update_draft", { draft_id: "FAKE-d1", ...args });
+  const file = { filename: "a.pdf", mime_type: "application/pdf", base64: btoa("%PDF") };
+
+  it("sends only what changed, once the draft is known to have no attachments", async () => {
+    const google = server();
+    const { body } = await update(google, { subject: "New", add_attachments: [file] });
+    expect(google.calls.map((c) => c.name)).toEqual(["get_draft", "update_draft"]);
+    expect(google.sent("get_draft")).toEqual([{ draftId: "FAKE-d1", messageFormat: "RAW" }]);
+    expect(google.sent("update_draft")).toEqual([
+      { draftId: "FAKE-d1", subject: "New", attachments: [{ filename: "a.pdf", mimeType: "application/pdf", content: btoa("%PDF") }] },
+    ]);
+    expect(body).toMatchObject({ updated: ["subject"], addedAttachments: [{ filename: "a.pdf" }], removedAttachments: [] });
+  });
+
+  it.each([
+    ["Google will not show it raw", refuse("Gmail: INVALID_ARGUMENT")],
+    ["Google cannot be asked", refuse("Gmail did not answer in time.")],
+    ["Google answers without the raw message", () => DRAFT],
+  ])("refuses when attachments might be lost: %s", async (_why, get_draft) => {
+    for (const change of [{ subject: "New" }, { add_attachments: [file] }]) {
+      const google = server({ get_draft });
+      const { isError, text } = await update(google, change);
+      expect(isError).toBe(true);
+      expect(text).toContain("Nothing was changed");
+      expect(google.sent("update_draft")).toEqual([]);
+    }
+  });
+
+  it('replaces every attachment when told to with "*"', async () => {
+    const google = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
+    const { body } = await update(google, { remove_attachments: ["*"], add_attachments: [file] });
+    expect(google.calls.map((c) => c.name)).toEqual(["update_draft"]);
+    expect(body).toMatchObject({ removedAttachments: ["*"], addedAttachments: [{ filename: "a.pdf" }] });
+  });
+
+  it.each([
+    ["emptying cc", { cc: "" }],
+    ["emptying the subject", { subject: " " }],
+    ["removing one attachment by name", { remove_attachments: ["a.pdf"] }],
+  ])("refuses %s, which the server would ignore or get wrong", async (_what, args) => {
+    const google = server();
+    const { isError, text } = await update(google, args);
+    expect(isError).toBe(true);
+    expect(text).toContain("Nothing was changed");
+    expect(google.calls).toEqual([]);
+  });
+
+  it("says a draft is missing rather than that it has attachments", async () => {
+    const google = server({ get_draft: refuse("Gmail: Requested entity was not found.") });
+    expect((await update(google, { subject: "New" })).text).toContain("was not found in this mailbox");
+  });
+});
+
+describe("a file sent to a draft", () => {
+  const toDraft = { kind: "gmail-draft", draftId: "FAKE-d1" } as const;
+  const staged = async (gmail: GmailMcp, size = 4) => {
+    const ctx = fakeContext({ gmail: gmail as never });
+    const { id } = await ctx.staging().put("a".repeat(32), { name: "a.pdf", mimeType: "application/pdf", size }, bytes("x".repeat(size)));
+    return { ctx, from: { kind: "transit", id } as const };
+  };
+
+  it("is attached when the draft has nothing to lose", async () => {
+    const google = server();
+    const { ctx, from } = await staged(google.gmail);
+    expect(await transfer(from, toDraft, ctx)).toMatchObject({ name: "a.pdf", size: 4, mode: "streamed" });
+    expect(google.sent("update_draft")).toEqual([
+      { draftId: "FAKE-d1", attachments: [{ filename: "a.pdf", mimeType: "application/pdf", content: btoa("xxxx") }] },
+    ]);
+  });
+
+  it("is refused when the draft has attachments, or the file is too big", async () => {
+    const full = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
+    const first = await staged(full.gmail);
+    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments already/);
+    const google = server();
+    const second = await staged(google.gmail, FILE_CAPS.googleMcp + 1);
+    await expect(transfer(second.from, toDraft, second.ctx)).rejects.toThrow(/cap is/);
+    expect([...full.sent("update_draft"), ...google.calls]).toEqual([]);
+  });
+});
+
+describe("labels and filters", () => {
+  it("translate names and leave out empty lists", async () => {
+    const google = server({
+      create_label: () => ({ labelId: "Label_1", name: "Tax", labelType: "USER" }),
+      update_message_labels: () => ({ messageId: "FAKE-m1", labelIds: ["Label_1"] }),
+    });
+    expect((await google.call("gmail_create_label", { name: "Tax" })).body).toEqual({ id: "Label_1", name: "Tax", type: "USER" });
+    expect((await google.call("gmail_modify_labels", { message_id: "FAKE-m1", remove_label_ids: ["INBOX"] })).body).toEqual({ id: "FAKE-m1", labelIds: ["Label_1"] });
+    await google.call("gmail_update_label", { label_id: "Label_1", name: "Tax 2" });
+    await google.call("gmail_create_filter", { from: "a@example.test", add_label_ids: ["Label_1"] });
+    expect(google.calls.map((c) => c.args)).toEqual([
+      { displayName: "Tax" },
+      { messageId: "FAKE-m1", removeLabelIds: ["INBOX"] },
+      { labelId: "Label_1", displayName: "Tax 2" },
+      { criteria: { from: "a@example.test" }, action: { addLabelIds: ["Label_1"] } },
+    ]);
+  });
+
+  it("passes on that a filter is waiting for approval", async () => {
+    const google = server({
+      create_filter: () => {
+        throw new ApprovalPendingError("FAKE-approval", "https://gw.example.test/manage/approvals");
+      },
+    });
+    expect((await google.call("gmail_create_filter", { from: "a", remove_label_ids: ["INBOX"] })).body.status).toBe("waiting_for_approval");
+  });
+
+  it.each([
+    ["gmail_delete_draft", { draft_id: "d", confirm: true }],
+    ["gmail_delete_label", { label_id: "l", confirm: true }],
+    ["gmail_delete_filter", { filter_id: "f", confirm: true }],
+    ["gmail_modify_labels", { message_id: "m", add_label_ids: ["TRASH"] }],
+    ["gmail_get_attachment", { message_id: "m", attachment_id: "a" }],
+  ])("%s says it cannot be done, and does nothing", async (name, args) => {
+    const google = server();
+    const { isError, text } = await google.call(name, args);
+    expect(isError).toBe(true);
+    expect(text).toContain("Google's MCP server");
+    expect(google.calls).toEqual([]);
+  });
+});

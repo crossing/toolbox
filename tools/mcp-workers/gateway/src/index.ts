@@ -42,6 +42,7 @@ import {
   fetchUserEmail,
   UpstreamError,
 } from "./google";
+import { GmailMcp } from "./gmailmcp";
 import { GoogleClient } from "./googleapi";
 import { resolveGoogleAccount } from "./googleroute";
 import { GoogleMcpClient } from "./googlemcp";
@@ -125,6 +126,11 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
         id: await approvals.hold(service, acct.label, call),
         url: approvalsUrl,
       }));
+    },
+    gmailClient: async (account) => {
+      await assertEnabled("gmail");
+      const { via, label } = await resolveGoogleAccount(vault, "gmail", account);
+      return via === "mcp" ? new GmailMcp(await ctx.googleMcpClient("gmail", label)) : ctx.googleClient("gmail", label);
     },
     driveClient: async (account) => {
       await assertEnabled("drive");

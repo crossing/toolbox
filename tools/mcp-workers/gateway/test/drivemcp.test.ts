@@ -310,6 +310,7 @@ describe("resolveGoogleAccount", () => {
     vault.setSetting(routeKey("drive", "a@example.test"), "mcp");
     expect(await resolveGoogleAccount(vault, "drive")).toEqual({ via: "mcp", accountService: "google-mcp", label: "a@example.test" });
     expect((await resolveGoogleAccount(vault, "gmail")).via).toBe("rest");
+    expect((await resolveGoogleAccount(vault, "other")).via).toBe("rest");
   });
 
   it("does not fall back to REST, or to another account, when the MCP link is gone", async () => {
@@ -322,6 +323,6 @@ describe("resolveGoogleAccount", () => {
     const vault = linked(["google", "a@example.test"], ["google-mcp", "b@example.test"]);
     expect((await resolveGoogleAccount(vault, "drive", "b@example.test")).via).toBe("mcp");
     expect((await resolveGoogleAccount(linked(["google-mcp", "b@example.test"]), "drive")).label).toBe("b@example.test");
-    await expect(resolveGoogleAccount(vault, "gmail", "b@example.test")).rejects.toThrow(/no linked gmail account/);
+    await expect(resolveGoogleAccount(vault, "other", "b@example.test")).rejects.toThrow(/no linked other account/);
   });
 });

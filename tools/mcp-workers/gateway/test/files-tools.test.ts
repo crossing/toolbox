@@ -55,8 +55,8 @@ function harness(opts: {
   const ctx = {
     email: "owner@example.com",
     canWrite: opts.canWrite ?? true,
-    async googleClient(service: string, account?: string) {
-      resolved.push([service, account]);
+    async gmailClient(account?: string) {
+      resolved.push(["gmail", account]);
       return gmail.client as never;
     },
     async driveClient(account?: string) {

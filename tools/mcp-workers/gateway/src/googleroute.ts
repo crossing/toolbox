@@ -14,6 +14,7 @@ export type GoogleVia = "rest" | "mcp";
 
 /** The services that can be switched, with a scope the MCP link must have for each. */
 export const ROUTED_SERVICES: Record<string, { mcpScopes: string[] }> = {
+  gmail: { mcpScopes: ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.readonly"] },
   drive: { mcpScopes: ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.readonly"] },
 };
 

@@ -23,6 +23,7 @@
 
 import type { FreeAgentClient } from "../freeagentapi";
 import { attachExportFor, DRIVE, exportedFilename } from "../drive";
+import { GmailMcp, notOverMcp, type GmailClient } from "../gmailmcp";
 import { GMAIL, parsePayload, type GmailPart } from "../gmail";
 import { DriveMcp, DriveNotFoundError, type DriveClient } from "../drivemcp";
 import { GoogleApiError, type GoogleClient } from "../googleapi";
@@ -36,7 +37,7 @@ import { enforceCap, FileError, FILE_CAPS, readAll, type FileCap, type FileMeta,
 /** Everything sources and sinks resolve through; built per tool call from the gateway context. */
 export interface FileContext {
   drive(account?: string): Promise<DriveClient>;
-  gmail(account?: string): Promise<GoogleClient>;
+  gmail(account?: string): Promise<GmailClient>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
   freeagent(): Promise<FreeAgentClient>;
   /** The user's staging area. */
@@ -255,7 +256,10 @@ class GmailSource implements Source {
   }
 
   private gmail(): Promise<GoogleClient> {
-    return (this.client ??= this.ctx.gmail(this.ref.account));
+    return (this.client ??= this.ctx.gmail(this.ref.account).then((gmail) => {
+      if (gmail instanceof GmailMcp) throw notOverMcp("download an attachment");
+      return gmail;
+    }));
   }
 
   stat(): Promise<FileMeta> {

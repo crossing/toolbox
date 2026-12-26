@@ -27,7 +27,7 @@ import { enforceCap, FileError, FILE_CAPS, TRANSIT_FOLDER, type SinkRef, type So
 export function fileContextFor(ctx: GatewayToolContext): FileContext {
   return {
     drive: (account) => ctx.driveClient(account),
-    gmail: (account) => ctx.googleClient("gmail", account),
+    gmail: (account) => ctx.gmailClient(account),
     whatsapp: () => ctx.whatsappBridge(),
     freeagent: () => ctx.freeagentClient(),
     staging: () => ctx.staging(),
