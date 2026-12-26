@@ -7,6 +7,7 @@ import { z } from "zod";
 import { FileError } from "./files/types";
 import { FreeAgentApiError, FreeAgentUpstreamError } from "./freeagentapi";
 import { GoogleApiError } from "./googleapi";
+import { GoogleMcpError } from "./googlemcp";
 import { UpstreamError } from "./google";
 
 // Multi-account tools all take the same optional selector.
@@ -104,6 +105,7 @@ export function asError(err: unknown) {
     text = "FreeAgent rejected the access token (401). Re-link this account on the management page.";
   } else if (
     err instanceof GoogleApiError ||
+    err instanceof GoogleMcpError ||
     err instanceof FreeAgentApiError ||
     err instanceof UpstreamError ||
     err instanceof FreeAgentUpstreamError ||

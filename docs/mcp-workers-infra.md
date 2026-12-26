@@ -107,7 +107,9 @@ live only inside the Worker and die with it. Current names:
 
 - `gateway-mcp`: `GWS_CLIENT_ID`, `GWS_CLIENT_SECRET`, `ALLOWED_EMAILS`,
   `FREEAGENT_CLIENT_ID`, `FREEAGENT_CLIENT_SECRET`, `ALLOWED_COMPANY`,
-  `VAULT_KEY`, `COOKIE_SECRET`, `FILES_URL_KEY`
+  `VAULT_KEY`, `COOKIE_SECRET`, `FILES_URL_KEY`. Optional, and not in the
+  manifest until the client exists: `GOOGLE_MCP_CLIENT_ID`,
+  `GOOGLE_MCP_CLIENT_SECRET` (see *The MCP client*)
 - `whatsapp-bridge`: none. It has no upstream OAuth and no HTTP surface; the
   WhatsApp session lives in its Durable Object and nowhere else.
 
@@ -179,8 +181,8 @@ cleans every one of them.
 
 ## Google
 
-Everything here lives in one personal-account Google Cloud project (the
-project id is in the private notes). **Console access needs
+Everything here except the MCP client lives in one personal-account Google
+Cloud project (the project id is in the private notes). **Console access needs
 `authuser=<the project-owner account>` in the URL** — the other allowlisted
 account gets "You need additional access" and it looks like a permissions
 bug. Nothing on this side is removed by deleting Workers.
@@ -202,8 +204,34 @@ it. The project has no API keys and no service accounts.
 The client is named after a Worker retired on 2026-12-25. Its only redirect
 URI is `https://mcp.xing.works/callback`. Its id/secret are the `mcp_client_id`
 / `mcp_client_secret` fields in 1Password. Deleting this client breaks the
-gateway's identity sign-in *and* its Google account linking — it is the
-single Google credential the gateway has.
+gateway's identity sign-in *and* its Gmail and Drive account linking.
+
+### The MCP client — its own project
+
+From 2027-02-01 Google's terms require agents to reach a consumer account
+through Google's MCP servers. The gateway does that for its clients: the
+`calendar_*` tools call `calendarmcp.googleapis.com` with grants from a second
+OAuth client, stored in the vault under the `google-mcp` namespace. The
+existing client keeps sign-in, Gmail and Drive.
+
+It sits in a separate Google Cloud project so that revoking one client's grant
+cannot take the other's with it. Setting it up:
+
+1. Enable `calendar-json.googleapis.com` and `calendarmcp.googleapis.com`.
+2. Consent screen: External, published to production, for the reason below.
+3. Scopes: `calendar.calendarlist.readonly`, `calendar.events.freebusy`,
+   `calendar.events.readonly`, `calendar.events`.
+4. A Web application client, marked as used by an AI-powered agent, with
+   redirect URI `https://mcp.xing.works/callback`.
+5. Put its id and secret in 1Password, add both names to
+   `secrets.manifest.json`, and push them with `op-cf-secrets.sh gateway`.
+6. On `/manage`: **Link Google Calendar**, then enable the Google Calendar
+   service. It is off by default.
+
+Without the two secrets the link button is not shown and nothing else changes.
+Google makes the account's owner approve some actions: deletes always, and
+usually anything that reaches other people. The gateway cannot pass a prompt on
+yet, so Google refuses those calls and the tool says so.
 
 ### Consent screen (Google Auth Platform)
 
@@ -339,7 +367,8 @@ Reverse of creation, so nothing is orphaned:
    custom domains.
 4. **KV namespace** — delete it explicitly; it survives step 3.
 5. **Custom domains** — verify none are orphaned; delete any that are.
-6. **Upstream OAuth apps** — delete the **Web** client `gws-mcp` (not the
+6. **Upstream OAuth apps** — delete the MCP client together with its Google
+   Cloud project, the **Web** client `gws-mcp` (not the
    Desktop `GWS`) and the FreeAgent app `freeagent-mcp` (not `Freeagent
    CLI`). Deleting either sibling breaks the local CLIs. The Google project
    itself can stay: its consent screen and lifetime user cap are shared with

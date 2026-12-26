@@ -1,4 +1,4 @@
-// Google OAuth for the gateway, two distinct flows against the same client:
+// Google OAuth for the gateway, two distinct flows:
 //
 // - Identity: connector auth and manage sign-in authenticate the human with
 //   openid+email and nothing else. No offline access, no refresh token — the
@@ -6,6 +6,10 @@
 // - Linking: /manage kicks off a real service-scope authorization
 //   (access_type=offline + prompt=consent) whose refresh token is what the
 //   vault stores; Gmail/Drive tool calls run on tokens refreshed from it.
+//
+// Google's MCP servers (googlemcp.ts) are reached through a second client, one
+// registered as driving an AI agent. It lives in its own Google Cloud project
+// and only ever links accounts; signing in stays with the first client.
 //
 // Never request the cloud-platform scope: Workspace accounts then die on
 // Google Cloud session reauth (invalid_rapt) — see the op-oauth history.
@@ -37,10 +41,30 @@ export const GOOGLE_WRITE_SCOPES = [
   "https://www.googleapis.com/auth/drive",
 ];
 
+// The same split for the MCP client: the scopes Google lists for its Calendar server.
+export const GOOGLE_MCP_READ_SCOPES = [
+  "openid",
+  "email",
+  "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+  "https://www.googleapis.com/auth/calendar.events.freebusy",
+  "https://www.googleapis.com/auth/calendar.events.readonly",
+];
+
+export const GOOGLE_MCP_WRITE_SCOPES = [
+  ...GOOGLE_MCP_READ_SCOPES,
+  "https://www.googleapis.com/auth/calendar.events",
+];
+
+const WRITE_ONLY_SCOPES = new Set(
+  [...GOOGLE_WRITE_SCOPES, ...GOOGLE_MCP_WRITE_SCOPES].filter(
+    (scope) => !GOOGLE_READ_SCOPES.includes(scope) && !GOOGLE_MCP_READ_SCOPES.includes(scope),
+  ),
+);
+
 // A linked account carries write capability iff its granted scopes include
 // any of the write-only ones (granular consent can subset what we asked for).
 export function scopesAllowWrite(scopes: string[]): boolean {
-  return scopes.some((scope) => !GOOGLE_READ_SCOPES.includes(scope) && GOOGLE_WRITE_SCOPES.includes(scope));
+  return scopes.some((scope) => WRITE_ONLY_SCOPES.has(scope));
 }
 
 export interface UpstreamTokens {

@@ -21,6 +21,8 @@ import {
   exchangeIdentityCode,
   exchangeLinkCode,
   fetchUserEmail,
+  GOOGLE_MCP_READ_SCOPES,
+  GOOGLE_MCP_WRITE_SCOPES,
   GOOGLE_READ_SCOPES,
   GOOGLE_WRITE_SCOPES,
   revokeToken,
@@ -34,7 +36,14 @@ import {
   FreeAgentUpstreamError,
   staticClient,
 } from "./freeagentapi";
-import { defaultServiceToggles, FREEAGENT_ACCOUNT_SERVICE, GOOGLE_ACCOUNT_SERVICE, SERVICES } from "./registry";
+import {
+  defaultServiceToggles,
+  FREEAGENT_ACCOUNT_SERVICE,
+  GOOGLE_ACCOUNT_SERVICE,
+  GOOGLE_MCP_ACCOUNT_SERVICE,
+  isGoogleAccount,
+  SERVICES,
+} from "./registry";
 import type { AccountInfo, AuditEntry } from "./vault";
 
 // What a vault account row's ciphertext decrypts to. The refresh token is the
@@ -68,10 +77,41 @@ interface LoginState {
   exp: number;
 }
 
+/** The two Google clients an account can be linked through: REST, or Google's MCP servers. */
+type GoogleLinkClient = "rest" | "mcp";
+
+interface GoogleLinkConfig {
+  accountService: string;
+  clientId: string;
+  clientSecret: string;
+  scopes: string[];
+}
+
+/** Null when that client's secrets are not on this gateway. */
+function googleLinkConfig(env: Env, client: GoogleLinkClient, write: boolean): GoogleLinkConfig | null {
+  if (client !== "mcp") {
+    return {
+      accountService: GOOGLE_ACCOUNT_SERVICE,
+      clientId: env.GWS_CLIENT_ID,
+      clientSecret: env.GWS_CLIENT_SECRET,
+      scopes: write ? GOOGLE_WRITE_SCOPES : GOOGLE_READ_SCOPES,
+    };
+  }
+  if (!env.GOOGLE_MCP_CLIENT_ID || !env.GOOGLE_MCP_CLIENT_SECRET) return null;
+  return {
+    accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
+    clientId: env.GOOGLE_MCP_CLIENT_ID,
+    clientSecret: env.GOOGLE_MCP_CLIENT_SECRET,
+    scopes: write ? GOOGLE_MCP_WRITE_SCOPES : GOOGLE_MCP_READ_SCOPES,
+  };
+}
+
 interface LinkState {
   kind: "link";
   owner: string; // the manage session's email — whose vault gets the account
   write: boolean;
+  /** Which client the grant is for. Signed, so the callback cannot be steered to the other one. */
+  client: GoogleLinkClient;
   nonce: string;
   exp: number;
 }
@@ -160,7 +200,7 @@ function renderAccountPicker(
   // Access level rides along in the label: pinning a service to a read-only
   // grant is legitimate, but it should not be a surprise when a write fails.
   const describe = (acct: AccountInfo) =>
-    acct.service === GOOGLE_ACCOUNT_SERVICE && !scopesAllowWrite(acct.scopes)
+    isGoogleAccount(acct.service) && !scopesAllowWrite(acct.scopes)
       ? `${acct.label} (read-only)`
       : acct.label;
   const options = [
@@ -183,6 +223,7 @@ function renderManagePage(
   accounts: AccountInfo[],
   serviceAccounts: Record<string, string>,
   audit: AuditEntry[],
+  googleMcpAvailable: boolean,
 ): string {
   const serviceRows = SERVICES.map((svc) => {
     const enabled = services[svc.id] ?? svc.defaultEnabled;
@@ -213,7 +254,7 @@ function renderManagePage(
       <td>${
         // Google links carry granted scopes; FreeAgent grants are always
         // full-access upstream (write tools are gated by the connector tier).
-        acct.service === GOOGLE_ACCOUNT_SERVICE
+        isGoogleAccount(acct.service)
           ? scopesAllowWrite(acct.scopes)
             ? "read + write"
             : "read-only"
@@ -267,12 +308,22 @@ function renderManagePage(
       <label class="check"><input type="checkbox" name="write" value="1"> write scopes</label>
       <button type="submit" class="primary">Link a Google account</button>
     </form>
+    ${
+      googleMcpAvailable
+        ? `<form method="post" action="/manage/link" class="field">
+      <input type="hidden" name="client" value="mcp">
+      <label class="check"><input type="checkbox" name="write" value="1"> write scopes</label>
+      <button type="submit">Link Google Calendar</button>
+    </form>`
+        : ""
+    }
     <form method="post" action="/manage/link-freeagent">
       <button type="submit">Link FreeAgent</button>
     </form>
   </div>
   <p class="hint" style="margin-bottom:0">Google's consent screen decides the account, and it must be
-  on the gateway's allowlist; write scopes cover drafts, labels, filters and Drive edits. FreeAgent
+  on the gateway's allowlist; write scopes cover drafts, labels, filters and Drive edits. Calendar goes
+  through Google's MCP servers and is a separate link (<span class="mono">google-mcp</span>), even for the same account. FreeAgent
   admits only the configured company. Relinking replaces a stored grant — that is how you change
   access level. WhatsApp is not an OAuth account: it is <a href="/manage/whatsapp">paired</a>
   instead.</p>
@@ -372,19 +423,23 @@ export async function handleManageCallback(
 async function handleLinkStart(request: Request, env: Env, url: URL, owner: string): Promise<Response> {
   const form = await request.formData();
   const write = form.get("write") === "1";
+  const client: GoogleLinkClient = form.get("client") === "mcp" ? "mcp" : "rest";
+  const config = googleLinkConfig(env, client, write);
+  if (!config) return messagePage("The Google MCP client is not configured on this gateway.", 503);
   const nonce = randomToken();
   const state = await signToken(env.COOKIE_SECRET, {
     kind: "link",
     owner,
     write,
+    client,
     nonce,
     exp: Date.now() + LOGIN_TTL_MS,
   } satisfies LinkState);
   const redirect = buildLinkRedirect({
-    clientId: env.GWS_CLIENT_ID,
+    clientId: config.clientId,
     redirectUri: `${url.origin}/callback`,
     state: `l.${state}`,
-    scopes: write ? GOOGLE_WRITE_SCOPES : GOOGLE_READ_SCOPES,
+    scopes: config.scopes,
   });
   return new Response(null, {
     status: 302,
@@ -421,18 +476,19 @@ export async function handleLinkCallback(
   const code = url.searchParams.get("code");
   if (!code) return messagePage("Google returned no code.", 400);
 
-  const requested = state.write ? GOOGLE_WRITE_SCOPES : GOOGLE_READ_SCOPES;
+  const config = googleLinkConfig(env, state.client, state.write);
+  if (!config) return messagePage("The Google MCP client is not configured on this gateway.", 503);
   let label: string;
   let refreshToken: string;
   let linked: { accessToken: string; expiresAt: number };
   let scopes: string[];
   try {
     const result = await exchangeLinkCode({
-      clientId: env.GWS_CLIENT_ID,
-      clientSecret: env.GWS_CLIENT_SECRET,
+      clientId: config.clientId,
+      clientSecret: config.clientSecret,
       code,
       redirectUri: `${url.origin}/callback`,
-      requestedScopes: requested,
+      requestedScopes: config.scopes,
     });
     refreshToken = result.tokens.refreshToken;
     linked = { accessToken: result.tokens.accessToken, expiresAt: result.tokens.expiresAt };
@@ -453,7 +509,7 @@ export async function handleLinkCallback(
   // cache with it so the first tool call needs no refresh.
   const issuedAt = Date.now();
   const ciphertext = await encryptJson(key, { refreshToken, ...linked, issuedAt } satisfies VaultBlob);
-  await vaultFor(env, owner).putAccount(GOOGLE_ACCOUNT_SERVICE, label, ciphertext, scopes);
+  await vaultFor(env, owner).putAccount(config.accountService, label, ciphertext, scopes);
   return new Response(null, {
     status: 302,
     headers: { location: "/manage", "set-cookie": clearCookie(NONCE_COOKIE) },
@@ -575,7 +631,14 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
     const audit = await vault.listAudit(50);
     return page(
       "gateway",
-      renderManagePage(email, config.services, config.accounts, config.serviceAccounts, audit),
+      renderManagePage(
+        email,
+        config.services,
+        config.accounts,
+        config.serviceAccounts,
+        audit,
+        googleLinkConfig(env, "mcp", false) !== null,
+      ),
       { who: whoBar(email) },
     );
   }
@@ -632,7 +695,7 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
       // refresh token dangles after the vault row is gone. FreeAgent has no
       // revocation endpoint — revoke from the FreeAgent app settings if
       // needed.
-      if (service === GOOGLE_ACCOUNT_SERVICE) {
+      if (isGoogleAccount(service)) {
         const acct = await vault.getAccount(service, label);
         if (acct) {
           try {
