@@ -123,6 +123,19 @@ generate a fresh one with `openssl rand -base64 32` whenever in doubt. It is
 deliberately not `COOKIE_SECRET`, so a session cookie can never pass as a
 file URL.
 
+### Approvals (`/manage/approvals`)
+
+Google's MCP servers hold some calls until the account's owner approves them.
+The gateway keeps the exact request, encrypted, in the owner's vault for up to 7
+days and gives the agent an id. The owner decides on `/manage/approvals`; the
+agent reads the outcome with `gateway_approval_result`.
+
+Nothing else can answer. The gateway does not hand the prompt to the calling MCP
+client, because it cannot tell whether an agent controls that client. An
+"always allow" is kept by Google for 90 days and covers every agent on the
+gateway, since Google sees them as one; remove it in
+[Workspace Studio](https://studio.workspace.google.com/settings).
+
 ### Signed file URLs and the `_Transit` sweep
 
 `https://mcp.xing.works/files/<token>` lets a sandbox with nothing but curl

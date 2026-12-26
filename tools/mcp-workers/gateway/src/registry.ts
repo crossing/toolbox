@@ -12,6 +12,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { registerApprovalTools, type Approvals } from "./approvals";
 import { registerCalendarReadTools, registerCalendarWriteTools } from "./calendar";
 import { registerDriveReadTools, registerDriveWriteTools } from "./drive";
 import type { FileUrlMethod } from "./files/signed";
@@ -26,7 +27,7 @@ import type { GoogleMcpClient } from "./googlemcp";
 import { registerSmsReadTools, registerSmsWriteTools } from "./sms";
 import type { SmsInboxApi } from "./smsstore";
 import { CALLER_ARG, CALLER_PARAM, callerFromContext, type CallerInfo } from "./caller";
-import { asResult, READ_ONLY } from "./toolutil";
+import { asResult, READ_ONLY, WAITING_META } from "./toolutil";
 import type { AccountInfo } from "./vault";
 import { registerWhatsappReadTools, registerWhatsappWriteTools } from "./whatsapp";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
@@ -69,7 +70,10 @@ export interface GatewayToolContext {
     maxBytes: number;
   }): Promise<{ url: string; expiresAt: number }>;
   // Best-effort write audit into the vault; failures never fail a tool call.
-  audit(tool: string, summary: string, status: "ok" | "error", caller?: CallerInfo): Promise<void>;
+  audit(tool: string, summary: string, status: "ok" | "error" | "waiting", caller?: CallerInfo): Promise<void>;
+  /** Calls Google holds for the owner, and the page where they decide. */
+  approvals: Approvals;
+  approvalsUrl: string;
 }
 
 // Audit summaries keep the arg shape without dumping full content (drafts,
@@ -92,7 +96,7 @@ export function summarizeArgs(args: unknown): string {
   return text.length > 200 ? text.slice(0, 200) + "…" : text;
 }
 
-type AnyToolHandler = (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean }>;
+type AnyToolHandler = (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; _meta?: Record<string, unknown> }>;
 type AnyToolConfig = {
   annotations?: { readOnlyHint?: boolean };
   inputSchema?: { safeExtend?(shape: Record<string, z.ZodType>): AnyToolConfig["inputSchema"] };
@@ -118,7 +122,7 @@ export function auditedServer(server: McpServer, ctx: GatewayToolContext): McpSe
             await ctx.audit(
               name,
               summarizeArgs(rest),
-              result?.isError ? "error" : "ok",
+              result?.isError ? "error" : result?._meta?.[WAITING_META] ? "waiting" : "ok",
               callerFromContext(extra, declared),
             );
           } catch {
@@ -206,7 +210,7 @@ const calendarService: ServiceDef = {
   id: "calendar",
   title: "Google Calendar",
   description:
-    "List, search and read events; create, change, answer and delete them, through Google's own MCP server. Deletes are confirm-gated, and anything Google wants approved by hand is refused for now.",
+    "List, search and read events; create, change, answer and delete them, through Google's own MCP server. Deletes are confirm-gated, and what Google wants approved by hand waits on the approvals page.",
   defaultEnabled: false,
   accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
   registerRead(server, ctx) {
@@ -309,6 +313,8 @@ export function defaultServiceToggles(): Record<string, boolean> {
 
 // Tools that exist in every session regardless of toggles.
 export function registerGatewayTools(server: McpServer, ctx: GatewayToolContext): void {
+  registerApprovalTools(server, () => ctx.approvals, ctx.approvalsUrl);
+
   server.registerTool(
     "gateway_ping",
     {

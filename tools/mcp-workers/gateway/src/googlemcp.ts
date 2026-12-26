@@ -9,9 +9,10 @@
 // those two headers out, but its servers refuse a call without them (-32020).
 //
 // Google can hold a call until the account's owner approves it: deletes always,
-// changes that reach other people usually. This client cannot carry an approval
-// yet, so it does not declare the elicitation capability. Google then refuses
-// such a call outright, and nothing here ever answers a prompt for the owner.
+// changes that reach other people usually. Given somewhere to keep such a call
+// (`hold`, approvals.ts), the client declares the elicitation capability and
+// hands the prompt over. Without one it declares nothing and Google refuses the
+// call. Only answer() replies to a prompt, and only the approvals page calls it.
 
 import { boundFetch, type Fetcher } from "@toolbox/mcp-shared";
 import type { GoogleTokenProvider } from "./googleapi";
@@ -29,15 +30,51 @@ export type GoogleMcpServer = keyof typeof GOOGLE_MCP_SERVERS;
 /** Every message is written for the model and safe to show it. */
 export class GoogleMcpError extends Error {}
 
-/** Google wants the account's owner to approve this call. Nothing was changed. */
+/** Google wants the account's owner to approve this call, and there is no way to ask them. Nothing was changed. */
 export class GoogleApprovalRequiredError extends GoogleMcpError {
   constructor(title: string) {
     super(
-      `${title} needs the account owner's approval for this action, and the gateway cannot pass that on yet. ` +
+      `${title} needs the account owner's approval for this action, and the gateway could not pass that on. ` +
         "Nothing was changed. Ask the owner to do it in the app; do not retry.",
     );
   }
 }
+
+/**
+ * The call is being kept until the owner decides. Thrown, so that a tool made of
+ * several calls stops here rather than carrying on as if this one had run;
+ * toolutil.ts turns it into an ordinary answer.
+ */
+export class ApprovalPendingError extends GoogleMcpError {
+  constructor(
+    readonly approvalId: string,
+    readonly url: string,
+  ) {
+    super("waiting for the account owner's approval; nothing was changed yet");
+  }
+}
+
+/** Google's question, as its form describes it. */
+export interface ApprovalPrompt {
+  message: string;
+  title: string;
+  options: { value: string; label: string }[];
+  /** Where the answer goes in the reply. */
+  requestKey: string;
+  field: string;
+}
+
+/** A call Google is holding, with all it takes to repeat it exactly. */
+export interface HeldCall {
+  server: GoogleMcpServer;
+  tool: string;
+  args: Json;
+  prompt: ApprovalPrompt;
+  requestState?: string;
+}
+
+/** Keeps a held call for the owner; returns its id and where they can decide. */
+export type HoldCall = (call: HeldCall) => Promise<{ id: string; url: string }>;
 
 type Json = Record<string, unknown>;
 
@@ -79,16 +116,58 @@ function contentText(result: Json): string {
     .join("\n");
 }
 
+/** The question in an input_required result, or null if it is not a single choice. */
+function readPrompt(result: Json): ApprovalPrompt | null {
+  const requests = Object.entries(isObject(result.inputRequests) ? result.inputRequests : {});
+  if (requests.length !== 1) return null;
+  const [requestKey, request] = requests[0]!;
+  if (!isObject(request) || request.method !== "elicitation/create" || !isObject(request.params)) return null;
+  const { mode, message, requestedSchema } = request.params;
+  const properties = isObject(requestedSchema) && isObject(requestedSchema.properties) ? Object.entries(requestedSchema.properties) : [];
+  if (mode !== "form" || properties.length !== 1) return null;
+  const [field, schema] = properties[0]!;
+  if (!isObject(schema) || !Array.isArray(schema.enum) || !schema.enum.every((value) => typeof value === "string")) return null;
+  const names = Array.isArray(schema.enumNames) ? schema.enumNames : [];
+  return {
+    message: typeof message === "string" ? message : "",
+    title: typeof schema.title === "string" ? schema.title : "Allow this action?",
+    options: (schema.enum as string[]).map((value, i) => ({ value, label: typeof names[i] === "string" ? names[i] : value })),
+    requestKey,
+    field,
+  };
+}
+
+type Outcome = { result: unknown } | { held: HeldCall };
+
 const clip = (text: string) => (text.length > 500 ? `${text.slice(0, 500)}…` : text);
 
 export class GoogleMcpClient {
   constructor(
     private tokens: GoogleTokenProvider,
     private fetcher: Fetcher = boundFetch,
+    private hold?: HoldCall,
   ) {}
 
   /** Calls one tool and returns its structured result, or its text when that is all there is. */
   async callTool(server: GoogleMcpServer, name: string, args: Json): Promise<unknown> {
+    const outcome = await this.send(server, name, args, {}, this.hold !== undefined);
+    if ("result" in outcome) return outcome.result;
+    if (!this.hold) throw new GoogleApprovalRequiredError(GOOGLE_MCP_SERVERS[server].title);
+    const { id, url } = await this.hold(outcome.held);
+    throw new ApprovalPendingError(id, url);
+  }
+
+  /** Repeats a held call with the owner's own choice. Google may ask again rather than run it. */
+  answer(call: HeldCall, choice: string): Promise<Outcome> {
+    const { requestKey, field } = call.prompt;
+    const reply = {
+      ...(call.requestState !== undefined && { requestState: call.requestState }),
+      inputResponses: { [requestKey]: { action: "accept", content: { [field]: choice } } },
+    };
+    return this.send(call.server, call.tool, call.args, reply, true);
+  }
+
+  private async send(server: GoogleMcpServer, name: string, args: Json, answers: Json, canAsk: boolean): Promise<Outcome> {
     const { url, title } = GOOGLE_MCP_SERVERS[server];
     const id = crypto.randomUUID();
     const body = JSON.stringify({
@@ -98,10 +177,11 @@ export class GoogleMcpClient {
       params: {
         name,
         arguments: args,
+        ...answers,
         _meta: {
           "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
           "io.modelcontextprotocol/clientInfo": { name: "gateway-mcp", version: "1" },
-          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientCapabilities": canAsk ? { elicitation: { form: {} } } : {},
         },
       },
     });
@@ -136,14 +216,18 @@ export class GoogleMcpClient {
     if (!isObject(reply?.result)) throw new GoogleMcpError(`${title} sent a reply the gateway could not read. ${UNSURE}`);
 
     const result = reply.result;
-    // Not expected while the capability is undeclared, but it must never read as success.
-    if (result.resultType === "input_required") throw new GoogleApprovalRequiredError(title);
+    if (result.resultType === "input_required") {
+      const prompt = readPrompt(result);
+      if (!prompt) throw new GoogleApprovalRequiredError(title);
+      const requestState = typeof result.requestState === "string" ? result.requestState : undefined;
+      return { held: { server, tool: name, args, prompt, ...(requestState !== undefined && { requestState }) } };
+    }
     if (result.resultType !== undefined && result.resultType !== "complete") {
       throw new GoogleMcpError(`${title} did not complete the call. ${UNSURE}`);
     }
     const output = contentText(result);
     if (result.isError === true) throw new GoogleMcpError(`${title}: ${clip(output) || "the call failed without a reason"}`);
-    return result.structuredContent ?? parseJson(output) ?? { text: output };
+    return { result: result.structuredContent ?? parseJson(output) ?? { text: output } };
   }
 
   private async post(url: string, title: string, name: string, body: string) {
@@ -183,4 +267,4 @@ export class GoogleMcpClient {
   }
 }
 
-const UNSURE = "If this was a change, check whether it was made before trying again.";
+export const UNSURE = "If this was a change, check whether it was made before trying again.";
