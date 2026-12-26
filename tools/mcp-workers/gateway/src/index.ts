@@ -39,11 +39,13 @@ import {
   UpstreamError,
 } from "./google";
 import { GoogleClient } from "./googleapi";
+import { GoogleMcpClient } from "./googlemcp";
 import { handleFreeagentLinkCallback, handleLinkCallback, handleManage, handleManageCallback } from "./manage";
 import {
   defaultServiceToggles,
   FREEAGENT_ACCOUNT_SERVICE,
   GOOGLE_ACCOUNT_SERVICE,
+  GOOGLE_MCP_ACCOUNT_SERVICE,
   registerGatewayTools,
   SERVICES,
   type GatewayToolContext,
@@ -51,7 +53,7 @@ import {
 import { inboxFor } from "./sms";
 import { handleSmsHook } from "./smshook";
 import { dispatchSms, dlrUrl } from "./smssend";
-import { vaultTokenSource, type VaultTokenSource } from "./tokencache";
+import { vaultTokenSource, type TokenService, type VaultTokenSource } from "./tokencache";
 import { NoLinkedAccountError, ServiceDisabledError } from "./toolutil";
 import { bridgeFor } from "./whatsapp";
 
@@ -85,7 +87,7 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     const enabled = await vault.isServiceEnabled(service, def?.defaultEnabled ?? false);
     if (!enabled) throw new ServiceDisabledError(service);
   };
-  const tokenSource = (service: "google" | "freeagent", label: string) => {
+  const tokenSource = (service: TokenService, label: string) => {
     const key = `${service}\n${label}`;
     let source = tokenSources.get(key);
     if (!source) {
@@ -105,6 +107,12 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
       const acct = await vault.getAccountForService(GOOGLE_ACCOUNT_SERVICE, service, account);
       if (!acct) throw new NoLinkedAccountError(service, account);
       return new GoogleClient(tokenSource(GOOGLE_ACCOUNT_SERVICE, acct.label));
+    },
+    googleMcpClient: async (service, account) => {
+      await assertEnabled(service);
+      const acct = await vault.getAccountForService(GOOGLE_MCP_ACCOUNT_SERVICE, service, account);
+      if (!acct) throw new NoLinkedAccountError(service, account);
+      return new GoogleMcpClient(tokenSource(GOOGLE_MCP_ACCOUNT_SERVICE, acct.label));
     },
     freeagentClient: async () => {
       await assertEnabled("freeagent");

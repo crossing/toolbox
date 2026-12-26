@@ -6,10 +6,13 @@
 //
 // Accounts: gmail and drive are separate catalog toggles but share one
 // linked-account namespace ("google") — a single Google link covers both,
-// because one upstream grant carries both services' scopes.
+// because one upstream grant carries both services' scopes. Services on
+// Google's MCP servers use "google-mcp" instead: the same person's account,
+// but a grant to a different OAuth client, so it is linked separately.
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { registerCalendarReadTools, registerCalendarWriteTools } from "./calendar";
 import { registerDriveReadTools, registerDriveWriteTools } from "./drive";
 import type { FileUrlMethod } from "./files/signed";
 import { registerFileReadTools, registerFileWriteTools } from "./files/tools";
@@ -19,6 +22,7 @@ import type { FreeAgentClient } from "./freeagentapi";
 import { registerGmailReadTools, registerGmailWriteTools } from "./gmail";
 import { registerRelayTools } from "./relay";
 import type { GoogleClient } from "./googleapi";
+import type { GoogleMcpClient } from "./googlemcp";
 import { registerSmsReadTools, registerSmsWriteTools } from "./sms";
 import type { SmsInboxApi } from "./smsstore";
 import { CALLER_ARG, CALLER_PARAM, callerFromContext, type CallerInfo } from "./caller";
@@ -29,7 +33,13 @@ import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 
 // The account namespaces links are stored under.
 export const GOOGLE_ACCOUNT_SERVICE = "google";
+export const GOOGLE_MCP_ACCOUNT_SERVICE = "google-mcp";
 export const FREEAGENT_ACCOUNT_SERVICE = "freeagent";
+
+/** Accounts that carry Google scopes and a revocable Google grant, whichever client holds it. */
+export function isGoogleAccount(service: string): boolean {
+  return service === GOOGLE_ACCOUNT_SERVICE || service === GOOGLE_MCP_ACCOUNT_SERVICE;
+}
 
 // What tool handlers get: identity, grant tier, and live vault-backed
 // resolvers. The client resolvers assert the service is still enabled, then
@@ -38,6 +48,7 @@ export interface GatewayToolContext {
   email: string;
   canWrite: boolean;
   googleClient(service: string, account?: string): Promise<GoogleClient>;
+  googleMcpClient(service: string, account?: string): Promise<GoogleMcpClient>;
   freeagentClient(): Promise<FreeAgentClient>;
   whatsappBridge(): Promise<WhatsAppBridgeApi>;
   smsInbox(): Promise<SmsInboxApi>;
@@ -190,6 +201,22 @@ const driveService: ServiceDef = {
   },
 };
 
+// Off until the MCP client exists and an account is linked through it.
+const calendarService: ServiceDef = {
+  id: "calendar",
+  title: "Google Calendar",
+  description:
+    "List, search and read events; create, change, answer and delete them, through Google's own MCP server. Deletes are confirm-gated, and anything Google wants approved by hand is refused for now.",
+  defaultEnabled: false,
+  accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
+  registerRead(server, ctx) {
+    registerCalendarReadTools(server, (account) => ctx.googleMcpClient("calendar", account));
+  },
+  registerWrite(server, ctx) {
+    registerCalendarWriteTools(auditedServer(server, ctx), (account) => ctx.googleMcpClient("calendar", account));
+  },
+};
+
 const freeagentService: ServiceDef = {
   id: "freeagent",
   title: "FreeAgent",
@@ -269,6 +296,7 @@ const filesService: ServiceDef = {
 export const SERVICES: ServiceDef[] = [
   gmailService,
   driveService,
+  calendarService,
   freeagentService,
   whatsappService,
   smsService,

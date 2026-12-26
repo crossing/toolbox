@@ -30,7 +30,7 @@ import type { VaultBlob } from "./manage";
 import { NoLinkedAccountError } from "./toolutil";
 
 /** Account namespaces whose tokens the vault refreshes (registry.ts *_ACCOUNT_SERVICE). */
-export type TokenService = "freeagent" | "google";
+export type TokenService = "freeagent" | "google" | "google-mcp";
 
 export interface AccessToken {
   accessToken: string;
@@ -71,13 +71,15 @@ export function refreshMarginMs(lifetimeMs?: number): number {
   return Math.min(MAX_REFRESH_MARGIN_MS, lifetimeMs / 4);
 }
 
-/** The env the broker needs: the vault key and the two OAuth clients. */
+/** The env the broker needs: the vault key and the OAuth clients. */
 export interface TokenEnv {
   VAULT_KEY: string;
   FREEAGENT_CLIENT_ID: string;
   FREEAGENT_CLIENT_SECRET: string;
   GWS_CLIENT_ID: string;
   GWS_CLIENT_SECRET: string;
+  GOOGLE_MCP_CLIENT_ID?: string;
+  GOOGLE_MCP_CLIENT_SECRET?: string;
 }
 
 /** The slice of VaultStore the broker reads and writes. */
@@ -129,6 +131,15 @@ export class TokenBroker {
     return this.key;
   }
 
+  private googleClient(service: "google" | "google-mcp"): { clientId: string; clientSecret: string } {
+    if (service === "google") return { clientId: this.env.GWS_CLIENT_ID, clientSecret: this.env.GWS_CLIENT_SECRET };
+    const { GOOGLE_MCP_CLIENT_ID: clientId, GOOGLE_MCP_CLIENT_SECRET: clientSecret } = this.env;
+    if (!clientId || !clientSecret) {
+      throw new UpstreamError("the Google MCP client is not configured on this gateway (GOOGLE_MCP_CLIENT_ID / GOOGLE_MCP_CLIENT_SECRET)");
+    }
+    return { clientId, clientSecret };
+  }
+
   private async resolve(service: TokenService, label: string, opts: AccessTokenOptions): Promise<AccessTokenResult> {
     const acct = this.store.getAccount(service, label);
     if (!acct) {
@@ -168,8 +179,8 @@ export class TokenBroker {
               fetcher: this.fetcher,
             })
           : await refreshUpstream({
-              clientId: this.env.GWS_CLIENT_ID,
-              clientSecret: this.env.GWS_CLIENT_SECRET,
+              // A refresh token only works with the client that issued it.
+              ...this.googleClient(service),
               refreshToken: blob.refreshToken,
               now,
               fetcher: this.fetcher,

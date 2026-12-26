@@ -16,6 +16,11 @@ export interface Env {
   // Secrets (op-cf-secrets):
   GWS_CLIENT_ID: string; // the Google web client named "gws-mcp", after a retired worker
   GWS_CLIENT_SECRET: string;
+  // The Google client registered as driving an AI agent, for Google's MCP
+  // servers. Optional: without it /manage does not offer the link, and the
+  // services that need it report no linked account.
+  GOOGLE_MCP_CLIENT_ID?: string;
+  GOOGLE_MCP_CLIENT_SECRET?: string;
   ALLOWED_EMAILS: string; // comma-separated Google account emails
   FREEAGENT_CLIENT_ID: string; // the FreeAgent app named "freeagent-mcp", after a retired worker
   FREEAGENT_CLIENT_SECRET: string;
