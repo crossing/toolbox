@@ -1,8 +1,8 @@
 // /files/<token> — the signed-URL endpoint, so a sandbox holding nothing but
-// curl can move one file in or out of Drive without an MCP session:
+// curl can move one file in or out without an MCP session:
 //
-//   curl -T report.pdf "$url"     PUT: fill a pre-created `_Transit` file
-//   curl -o report.pdf "$url"     GET: download a Drive file
+//   curl -T report.pdf "$url"     PUT: upload into the staging area
+//   curl -o report.pdf "$url"     GET: download a staged or a Drive file
 //   curl -sI .../files/healthcheck   204, no token: proves the host is reachable
 //
 // The token (files/signed.ts) is the whole credential, so this route sits in
@@ -10,25 +10,23 @@
 // grant held server-side (grantStoreFor below). Beyond the MAC and the grant's
 // expiry and method, the route re-checks only what an owner would reach for
 // after a leak: the user is still on ALLOWED_EMAILS and the Files service is
-// still on (Drive's own toggle is checked with the client). Both bite before the PUT claim and before any Drive call, so
-// switching Files off kills every URL already issued. What a token binds:
+// still on (Drive's own toggle is checked with the client, for Drive files).
+// Both bite before the PUT claim and before any bytes move, so switching Files
+// off kills every URL already issued. What a token binds:
 //
-//   GET  target = "<driveFileId>" or "<driveFileId>;export=<mime>" for a Google
+//   GET  target = "transit:<id>" for a staged file, else "<driveFileId>" or "<driveFileId>;export=<mime>" for a Google
 //        Docs-native file (default export: PDF). maxBytes = the size when
 //        signed; a file that has since grown past it is refused.
-//   PUT  target = the Drive file id of a placeholder the issuing tool created
-//        in `_Transit`. The resumable session is opened here, at request time,
-//        against that file — never stored in the grant, because a session URI
-//        is an uncapped upload credential.
+//   PUT  target = "transit:<id>", an id nothing is stored under yet; the grant
+//        carries the name and type the file will have.
 //
 // PUT is single-use: the grant's `used` flag is set by an atomic claim in the
 // grant store (see grantStoreFor for why that is a Durable Object, not KV).
 // The claim happens before any bytes move: a failed upload burns the URL, and
-// the caller asks for a fresh one rather than this route guessing whether
-// Drive kept a partial write.
+// the caller asks for a fresh one. A failed upload stores nothing.
 //
 // Every response is no-store and no-referrer (the token is in the path), and
-// no error ever echoes the token, a session URI, or a Google error body. The
+// no error ever echoes the token or a Google error body. The
 // path does still reach Cloudflare's Workers Logs, which record each request
 // URL: only an opaque id now, but still a bearer credential until it expires;
 // docs/mcp-workers-infra.md records that as a known exposure.
@@ -40,7 +38,7 @@ import { GoogleApiError, GoogleClient } from "../googleapi";
 import { GOOGLE_ACCOUNT_SERVICE, SERVICES } from "../registry";
 import { vaultTokenSource } from "../tokencache";
 import { NoLinkedAccountError, ServiceDisabledError } from "../toolutil";
-import { formatRef } from "./refs";
+import { formatRef, parseSourceRef } from "./refs";
 import {
   verifyToken,
   type FileGrantStore,
@@ -49,6 +47,7 @@ import {
   type StoredGrant,
   type VerifyFailure,
 } from "./signed";
+import { StagingArea } from "./staging";
 import { FILE_CAPS, FileError } from "./types";
 
 export const FILES_PREFIX = "/files/";
@@ -72,6 +71,23 @@ export function fileUrl(origin: string, token: string): string {
 /** A GET target, in the grammar this route parses. */
 export function fileUrlTarget(fileId: string, exportMime?: string): string {
   return exportMime ? `${fileId};export=${exportMime}` : fileId;
+}
+
+const STAGED_TARGET = "transit:";
+
+/** True for a target in the staging area, which involves no linked account. */
+export function isStagedTarget(target: string): boolean {
+  return target.startsWith(STAGED_TARGET);
+}
+
+function stagedId(target: string): string {
+  const ref = parseSourceRef(target);
+  if (ref.kind !== "transit") throw new FileError(400, "file URL target is not understood");
+  return ref.id;
+}
+
+export function stagingFor(env: Env, email: string, now?: () => number): StagingArea {
+  return new StagingArea(env.TRANSIT_BUCKET, email, now);
 }
 
 function parseGetTarget(target: string): { fileId: string; exportMime?: string } {
@@ -228,7 +244,23 @@ async function driveMeta(client: GoogleClient, fileId: string): Promise<DriveFil
   })) as DriveFile;
 }
 
+async function handleStagedGet(env: Env, grant: FileUrlGrant, deps: FilesDeps, headOnly: boolean): Promise<Response> {
+  const staging = stagingFor(env, grant.userId, deps.now);
+  const id = stagedId(grant.target);
+  const { file, body } = headOnly ? { file: await staging.stat(id), body: null } : await staging.open(id);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      ...BASE_HEADERS,
+      "content-disposition": contentDisposition(file.name),
+      "content-type": file.mimeType,
+      "content-length": String(file.size),
+    },
+  });
+}
+
 async function handleGet(env: Env, grant: FileUrlGrant, deps: FilesDeps, headOnly: boolean): Promise<Response> {
+  if (isStagedTarget(grant.target)) return handleStagedGet(env, grant, deps, headOnly);
   const { fileId, exportMime } = parseGetTarget(grant.target);
   const client = await driveClient(env, grant, deps);
   const meta = await driveMeta(client, fileId);
@@ -280,28 +312,21 @@ async function handlePut(
   const limit = Math.min(grant.maxBytes, FILE_CAPS.signedPut);
   if (size > limit) return fail(413, `upload is ${size} bytes; this URL accepts at most ${limit}`);
 
-  // The client is built before the claim (a vault lookup, no network): an
-  // account unlinked since the URL was issued is refused without burning it.
-  const client = await driveClient(env, grant, deps);
+  // URLs issued before staging moved to R2 name a Drive placeholder.
+  if (!isStagedTarget(grant.target) || !grant.upload) return fail(410, "file URL is no longer accepted; ask for a new one");
+  const id = stagedId(grant.target);
 
   // The atomic step: of any number of concurrent PUTs, exactly one gets true.
   if (!(await grantStoreFor(env).claim(jti, (deps.now ?? Date.now)()))) return spent();
 
-  const fileId = grant.target;
-  const meta = await driveMeta(client, fileId);
-  const session = await client.startResumableUpload({}, meta.mimeType || "application/octet-stream", size, {
-    fileId,
-    query: { fields: FILE_FIELDS },
-  });
-  const body = request.body ?? new ReadableStream<Uint8Array>({ start: (c) => c.close() });
-  const uploaded = (await client.uploadToSession(session, body, size)) as DriveFile;
-  const ref = formatRef({ kind: "drive", fileId, ...(grant.account !== null && { account: grant.account }) });
+  const file = await stagingFor(env, grant.userId, deps.now).put(id, { ...grant.upload, size }, request.body ?? new Uint8Array());
   return json(200, {
-    ref,
-    name: uploaded.name ?? meta.name,
-    mimeType: uploaded.mimeType ?? meta.mimeType,
-    size: uploaded.size !== undefined ? Number(uploaded.size) : size,
-    ...(uploaded.md5Checksum && { md5: uploaded.md5Checksum }),
+    ref: formatRef({ kind: "transit", id }),
+    name: file.name,
+    mimeType: file.mimeType,
+    size: file.size,
+    ...(file.md5 && { md5: file.md5 }),
+    expires_at: new Date(file.expiresAt).toISOString(),
   });
 }
 
@@ -310,8 +335,7 @@ function errorResponse(err: unknown): Response {
   if (err instanceof FileError) return fail(err.status, err.message);
   if (err instanceof ServiceDisabledError || err instanceof NoLinkedAccountError) return fail(403, err.message);
   if (err instanceof GoogleApiError) {
-    // Status only: Google's messages can quote request URLs, and a resumable
-    // session URL is a credential.
+    // Status only: Google's messages can quote request URLs.
     if (err.status === 404) return fail(404, "file not found in Drive (deleted, or not visible to the linked account)");
     return fail(502, `Drive refused the request (status ${err.status})`);
   }

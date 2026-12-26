@@ -20,12 +20,14 @@ Use it instead of base64 round-trips (`gmail_get_attachment` → `drive_create_f
 | Gmail attachment | `gmail:<messageId>/<attachmentId>` | `gmail_get_message` |
 | WhatsApp media | `wa:<chatJid>/<messageId>` | `whatsapp_list_messages` |
 | FreeAgent attachment | `freeagent:attachment/<id>` | `attachment.id` on a bill, expense or explanation; `freeagent_attachment_get` |
+| Staged file | `transit:<id>` | `file_upload_url`, `file_download_url`, or a transfer to `drive:folder/_Transit` |
 
 Sinks (only valid as `to`):
 
 | Sink | Syntax |
 |---|---|
-| Drive folder | `drive:folder/<folderId>`; also `drive:folder/_Transit`, `drive:folder/root` |
+| Drive folder | `drive:folder/<folderId>`; also `drive:folder/root` |
+| Staging area | `drive:folder/_Transit` (not a Drive folder, despite the name; see below) |
 | Existing Gmail draft | `gmail:draft/<draftId>` (from `gmail_list_drafts`, not a message id) |
 | WhatsApp send | `wa:send/<phone in international format, or JID>` |
 | FreeAgent attachment | `freeagent:bill/<id>`, `freeagent:explanation/<id>`, `freeagent:expense/<id>` |
@@ -41,7 +43,7 @@ means the file lives in a different one, so retry with `?account=`.
 |---|---|
 | `file_stat(ref)` | Name, type, size, md5. Check a file against a cap before sending it. |
 | `file_transfer(from, to, name?, …)` | Any source to any sink, server-side. |
-| `file_upload_url(name, mime_type, size)` | Signed PUT URL into `_Transit` for a sandbox. |
+| `file_upload_url(name, mime_type, size)` | Signed PUT URL into the staging area for a sandbox. |
 | `file_download_url(ref)` | Signed GET URL for any ref, for a sandbox. |
 
 **Every gateway write tool requires `caller`**, including all of the tools above except
@@ -60,15 +62,17 @@ file_transfer from=gmail:<msg>/<att>       to=freeagent:bill/<billId>  descripti
 file_transfer from=freeagent:attachment/<id>  to=drive:folder/<folderId>
 ```
 
-- **Drive to Drive in the same account is free.** Out of `_Transit` the file is *moved*
-  (same id). Anything else is *copied*. No bytes go through the Worker either way.
+- **A staged file sent to a Drive folder is filed.** The gateway uploads it, checks that
+  Drive has the same bytes, then deletes the staged copy. Use the new `drive:` ref after that.
+- **Drive to Drive in the same account is free.** Drive copies the file; no bytes go
+  through the Worker.
 - **Google Docs, Sheets and Slides are exported** when the sink is not Drive: Docs, Slides
   and Drawings to PDF, Sheets to xlsx. Pass `export_mime_type` for another format. A
   `name` without the export's extension gets it appended.
 - **`wa:send/` needs `confirm: true`.** A send cannot be undone. Confirm only when the
   person asked for that send to that recipient.
-- The result reports `mode` (`moved`, `copied` or `streamed`). When the file landed in
-  Drive, it also gives the new `ref`.
+- The result reports `mode`: `moved` (filed out of staging), `copied`, or `streamed` (the
+  source is still there). When the file landed in Drive or staging it gives the new `ref`.
 - **FreeAgent records in a locked accounting period refuse attachments.** Check
   `is_locked` on the bill, expense or explanation first. The error names the lock.
 - **FreeAgent attachments** are read with `freeagent_attachment_get` (metadata only) and
@@ -84,7 +88,7 @@ The older pair tools (`drive_save_gmail_attachment`, `drive_save_whatsapp_media`
 Use this when the code runs somewhere that holds bytes on disk but can only reach the
 gateway over HTTPS: a cloud Code session, a routine, or the claude.ai code sandbox.
 
-**Upload a local file into Drive:**
+**Upload a local file:**
 
 1. Get the size: `stat -c %s report.pdf` (or `wc -c < report.pdf`).
 2. Call `file_upload_url` with `name="2026-10-03 Report.pdf"`, `mime_type="application/pdf"`
@@ -95,16 +99,17 @@ gateway over HTTPS: a cloud Code session, a routine, or the claude.ai code sandb
    curl -sS --fail-with-body -T report.pdf "<url>"
    ```
 
-   The response is JSON `{ref, name, mimeType, size, md5}`. Compare `md5` with
+   The response is JSON `{ref, name, mimeType, size, md5, expires_at}`. Compare `md5` with
    `md5sum report.pdf` when integrity matters.
-4. `ref` is now an ordinary `drive:` ref. File it with `file_transfer` into a PARA folder.
-   That is a move, so the id stays the same. Or send it on to Gmail, WhatsApp or FreeAgent.
+4. `ref` is a `transit:` ref. File it with `file_transfer` into a PARA folder, which gives
+   it a `drive:` ref, or send it on to Gmail, WhatsApp or FreeAgent. It is not a Drive file
+   yet, so `drive_*` tools and `drive_attachments` cannot see it.
 
 **Download any ref to local disk:**
 
-1. Call `file_download_url` with the ref. Drive files are served directly. Gmail and
-   WhatsApp refs are first copied into `_Transit`, which needs the write grant. In that
-   case the returned `ref` is the copy.
+1. Call `file_download_url` with the ref. Drive and staged files are served directly.
+   Gmail, WhatsApp and FreeAgent refs are first copied into staging, which needs the write
+   grant. In that case the returned `ref` is the copy.
 2. Run the `curl` line it returns:
 
    ```bash
@@ -135,16 +140,17 @@ working around it.
 
 ## `_Transit`
 
-`_Transit` is a folder at the root of the default Drive account and the gateway's staging
-area. Signed uploads land there, and so do the staged copies behind `file_download_url`.
-There is only the one: `drive:folder/_Transit?account=...` is refused.
+`_Transit` is the gateway's own staging area. It is not in Drive and nobody can browse it:
+the `transit:` ref is the only way to a staged file, so keep it until the file is filed.
 
-- **Ingesting means moving.** `file_transfer` from a `_Transit` file into its PARA
-  folder keeps the file id. Do this as soon as the file's home is known.
-- **Seven days, then trash.** A daily sweep trashes `_Transit` files older than 7 days.
-  It never deletes them, so Drive keeps a trashed file for 30 more days. A swept file
-  can still be ingested by its ref within those 30 days: the move restores it.
+- **File it as soon as its home is known**, with `file_transfer` into the PARA folder.
+- **Seven days, then gone for good.** There is no trash to recover a staged file from.
+  `expires_at` says when.
+- **Unlinking an account deletes** whatever was staged from it.
 - Never treat `_Transit` as storage. A file still there is a file nobody filed.
+
+Older uploads may still sit in a Drive folder called `_Transit`. Those keep their `drive:`
+refs, and filing one moves it without changing its id. A daily sweep trashes them after 7 days.
 
 ## Size ceilings
 
@@ -154,6 +160,7 @@ A transfer over a cap is refused before any bytes move, with both numbers in the
 |---|---|---|
 | Drive → Drive folder (same account) | none | server-side move or copy |
 | Any source → Drive folder | streamed | resumable upload |
+| Any source → `_Transit` | 100 MB | keeps staging small |
 | Gmail attachment as a source | 25 MB | one base64 JSON field |
 | Google-native export | 10 MB | Drive's export limit |
 | WhatsApp media as a source | 100 MB (32 MB if the message has no size) | bridge streaming ceiling |

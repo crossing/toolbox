@@ -14,10 +14,9 @@
 // from every other use of the key, and FILES_URL_KEY is its own secret, so a
 // session cookie (crypto.ts signToken, keyed by COOKIE_SECRET) never passes.
 //
-// `target` names a Drive file id (GET: the file to serve; PUT: the pre-created
-// `_Transit` file whose content the upload fills) or an export descriptor —
-// never a resumable session URI: http.ts opens the session at request time,
-// so no uncapped upload credential is ever stored or handed out.
+// `target` names a staged file (transit:<id>) or, for a GET, a Drive file id or
+// export descriptor. A PUT's staged file does not exist until the upload, so
+// its grant also carries the name and type to store.
 //
 // Expiry and method are checked in verifyToken. Single use for PUT is the
 // route's job: it calls the store's claim once the size checks pass.
@@ -36,10 +35,12 @@ export interface FileUrlGrant {
   v: typeof VERSION;
   /** The gateway identity (normalized email) whose vault holds the credentials. */
   userId: string;
-  /** Linked-account label for the Drive call; null is the default account. */
+  /** Linked-account label for the Drive call; null for a staged file. */
   account: string | null;
   method: FileUrlMethod;
   target: string;
+  /** PUT: what the uploaded file will be called, and its type. */
+  upload?: { name: string; mimeType: string };
   /** PUT: the largest body accepted. GET: the size the file had when signed. */
   maxBytes: number;
   /** Expiry, epoch milliseconds. */
@@ -68,6 +69,7 @@ export interface SignRequest {
   account?: string | null;
   method: FileUrlMethod;
   target: string;
+  upload?: { name: string; mimeType: string };
   maxBytes: number;
   /** Defaults to, and may not exceed, FILE_URL_TTL_MS. */
   ttlMs?: number;
@@ -120,6 +122,7 @@ export async function signToken(
     account: request.account ?? null,
     method: request.method,
     target: request.target,
+    ...(request.upload && { upload: request.upload }),
     maxBytes: request.maxBytes,
     exp: issuedAt + ttl,
   };

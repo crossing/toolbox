@@ -32,9 +32,8 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { partialFileContext } from "./files/sources";
+import { partialFileContext, type FileContext } from "./files/sources";
 import { transfer, type TransferResult } from "./files/transfer";
-import type { TransitCache } from "./files/transit";
 import type { GoogleClient } from "./googleapi";
 import { ACCOUNT_PARAM, run, WRITE } from "./toolutil";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
@@ -45,8 +44,9 @@ export interface RelayClients {
   gmail(account?: string): Promise<GoogleClient>;
   drive(account?: string): Promise<GoogleClient>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
-  /** Where the `_Transit` id is cached, so parent_id "_Transit" works as it does in file_transfer. */
-  vault: TransitCache;
+  /** Staging, so parent_id "_Transit" works as it does in file_transfer. */
+  staging: FileContext["staging"];
+  origin: FileContext["origin"];
 }
 
 /** The old result shape (Drive file JSON plus bytes/relayed), with the new ref and mode alongside. */
@@ -56,7 +56,7 @@ function relayResult(result: TransferResult): Record<string, unknown> {
 }
 
 export function registerRelayTools(server: McpServer, clients: RelayClients): void {
-  const files = partialFileContext({ gmail: clients.gmail, drive: clients.drive, whatsapp: clients.whatsapp, vault: clients.vault });
+  const files = partialFileContext(clients);
 
   server.registerTool(
     "drive_save_gmail_attachment",

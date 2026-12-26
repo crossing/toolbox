@@ -35,7 +35,7 @@ function vaultWithTransit() {
 }
 
 describe("transfer into a Drive folder: move vs copy", () => {
-  it("moves a file out of _Transit, keeping its id", async () => {
+  it("moves a file out of the old Drive _Transit folder, keeping its id", async () => {
     const { client, calls } = drive({ id: "FAKEfile01", parents: [TRANSIT] });
     const ctx = fakeContext({ drive: client, vault: vaultWithTransit() });
     const result = await transfer(
@@ -65,11 +65,12 @@ describe("transfer into a Drive folder: move vs copy", () => {
     expect(calls.some((c) => c.method === "PATCH" || c.op === "getStream")).toBe(false);
   });
 
-  it("copies into _Transit itself, resolving the sentinel to the folder id", async () => {
+  it("stages a Drive file rather than copying it when sent to _Transit", async () => {
     const { client, calls } = drive({ id: "FAKEfile01", parents: ["FAKEelsewhere"] });
     const ctx = fakeContext({ drive: client, vault: vaultWithTransit() });
-    await transfer({ kind: "drive", fileId: "FAKEfile01" }, { kind: "drive-folder", parentId: "_Transit" }, ctx);
-    expect(calls.find((c) => c.url.endsWith("/copy"))!.body).toMatchObject({ parents: [TRANSIT] });
+    const result = await transfer({ kind: "drive", fileId: "FAKEfile01" }, { kind: "drive-folder", parentId: "_Transit" }, ctx);
+    expect(result).toMatchObject({ mode: "streamed", ref: expect.stringMatching(/^transit:[0-9a-f]{32}$/), size: 3 });
+    expect(calls.every((c) => c.op === "getJson" || c.op === "getStream")).toBe(true);
   });
 
   it("streams across Drive accounts rather than copying", async () => {

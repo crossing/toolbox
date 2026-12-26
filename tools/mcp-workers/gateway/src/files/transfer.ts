@@ -1,13 +1,17 @@
 // transfer(): any source to any sink, in the cheapest way the pair allows.
 //
-//   1. Drive to a Drive folder in the same account: no bytes move. Out of
-//      `_Transit` the file is moved (same id), anything else copied.
+//   1. Drive to a Drive folder in the same account: no bytes move. Out of the
+//      old Drive `_Transit` folder the file is moved (same id), anything else
+//      copied.
 //   2. Otherwise stat, check the sink's cap against the size (and the sink's
 //      own precheck), then open and hand the stream to the sink. A refusal on
 //      size comes before the download, never after it — except where a size
 //      only exists once the bytes do (a Drive export, a Gmail attachment id
 //      the message no longer lists): there the sink's cap is passed down and
 //      the read stops at it. Whatever stat() opened is released on refusal.
+//
+// Filing a staged file into Drive ends its staging: once Drive reports the
+// same checksum, the staged copy is deleted and the transfer counts as a move.
 //
 // Accounts are compared as given: a ref with no ?account= and one naming the
 // default account by label count as different, and fall to the streamed path.
@@ -18,7 +22,7 @@ import { exportedFilename } from "../drive";
 import { makeSink, type SinkOptions } from "./sinks";
 import { getDriveFileMeta, makeSource, type FileContext, type SourceOptions } from "./sources";
 import { findTransitFolder, isInTransit } from "./transit";
-import { enforceCap, type SinkRef, type SinkResult, type SourceRef } from "./types";
+import { enforceCap, FileError, type FileMeta, type SinkRef, type SinkResult, type SourceRef, TRANSIT_FOLDER } from "./types";
 import { formatRef } from "./refs";
 
 export interface TransferOptions extends SinkOptions, SourceOptions {
@@ -35,7 +39,10 @@ export interface TransferOptions extends SinkOptions, SourceOptions {
 export interface TransferResult extends SinkResult {
   from: string;
   to: string;
-  /** moved: same Drive file, new parent. copied: server-side Drive copy. streamed: bytes went through the Worker. */
+  /**
+   * moved: the file has left `_Transit` for a Drive folder. copied: server-side
+   * Drive copy. streamed: bytes went through the Worker and the source is untouched.
+   */
   mode: "moved" | "copied" | "streamed";
   mimeType: string;
 }
@@ -82,11 +89,35 @@ export async function transfer(
     mimeType,
   };
   try {
-    const result = await sink.put(meta, opened.body);
-    return { ...labels, ...result, mode: "streamed", mimeType: meta.mimeType };
+    const result = await sink.put(meta, opened.body, source);
+    const filed = from.kind === "transit" && to.kind === "drive-folder" && to.parentId !== TRANSIT_FOLDER;
+    const moved = filed && (await unstage(from.id, opened.meta, result, ctx));
+    return { ...labels, ...result, mode: moved ? "moved" : "streamed", mimeType: meta.mimeType };
   } catch (err) {
     // A sink that refused before reading leaves the body open; release it.
     await opened.body.cancel().catch(() => {});
     throw err;
   }
+}
+
+/**
+ * Deletes a staged file now that Drive has it; true when it is gone. It stays
+ * (and expires by itself) whenever Drive did not confirm the bytes.
+ */
+async function unstage(id: string, staged: FileMeta, landed: SinkResult, ctx: FileContext): Promise<boolean> {
+  const md5 = (landed.result as { md5Checksum?: string } | undefined)?.md5Checksum;
+  if (!md5 || !staged.md5) return false;
+  if (md5 !== staged.md5) {
+    throw new FileError(
+      502,
+      `Drive stored "${landed.name}" as ${landed.ref} with different content. Check and delete that file, then file transit:${id} again; it is still staged.`,
+    );
+  }
+  return ctx
+    .staging()
+    .delete(id)
+    .then(
+      () => true,
+      () => false,
+    );
 }

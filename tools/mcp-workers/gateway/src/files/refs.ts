@@ -17,10 +17,11 @@ const JID = /^[A-Za-z0-9._:-]{1,128}@[a-z][a-z.]{0,63}$/;
 const PHONE = /^\+?[0-9]{6,15}$/;
 const WA_MESSAGE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const NUMERIC_ID = /^[0-9]{1,20}$/;
+const STAGED_ID = /^[0-9a-f]{32}$/;
 const FREEAGENT_TARGETS: readonly FreeAgentTarget[] = ["bill", "explanation", "expense"];
 
 const SOURCE_SHAPES =
-  "drive:<fileId>[?account=], gmail:<messageId>/<attachmentId>[?account=], wa:<chatJid>/<messageId>, freeagent:attachment/<id>";
+  "drive:<fileId>[?account=], gmail:<messageId>/<attachmentId>[?account=], wa:<chatJid>/<messageId>, freeagent:attachment/<id>, transit:<id>";
 const SINK_SHAPES =
   "drive:folder/<parentId>[?account=], gmail:draft/<draftId>[?account=], wa:send/<recipient>, freeagent:bill|explanation|expense/<id>";
 
@@ -62,7 +63,7 @@ function split(ref: string, kind: "source" | "sink", shapes: string): Split {
 }
 
 function noAccount(ref: string, s: Split, service: string): void {
-  if (s.account !== undefined) fail(`"${ref}": ${service} refs take no ?account= — there is only one ${service} link`);
+  if (s.account !== undefined) fail(`"${ref}": ${service} refs take no ?account=`);
 }
 
 function twoParts(ref: string, path: string, shape: string): [string, string] {
@@ -108,6 +109,10 @@ export function parseSourceRef(ref: string): SourceRef {
       if (!NUMERIC_ID.test(id)) fail(`"${ref}": "${id}" is not a FreeAgent attachment id (the number at the end of its url)`);
       return { kind: "freeagent-attachment", id };
     }
+    case "transit":
+      noAccount(ref, s, "transit");
+      if (!STAGED_ID.test(s.path)) fail(`"${ref}" is malformed; expected transit:<id> as file_upload_url returned it`);
+      return { kind: "transit", id: s.path };
     default:
       return fail(`"${ref}": unknown scheme "${s.scheme}"; expected one of ${SOURCE_SHAPES}`);
   }
@@ -120,10 +125,9 @@ export function parseSinkRef(ref: string): SinkRef {
       const [what, parentId] = twoParts(ref, s.path, "drive:folder/<parentId>");
       if (what !== "folder") fail(`"${ref}" is malformed; Drive destinations are drive:folder/<parentId>`);
       if (parentId !== TRANSIT_FOLDER && !TOKEN.test(parentId)) fail(`"${ref}": "${parentId}" is not a Drive folder id`);
-      // One `_Transit`, in the default Drive account: that is the folder the
-      // expiry sweep cleans, so a labelled one would never be emptied.
+      // Staging belongs to the user, not to any Drive account.
       if (parentId === TRANSIT_FOLDER && s.account !== undefined) {
-        fail(`"${ref}": _Transit lives in the default Drive account; drop ?account=, or name a folder id in that account`);
+        fail(`"${ref}": _Transit is the gateway's own staging area; drop ?account=, or name a folder id in that account`);
       }
       return { kind: "drive-folder", parentId, ...(s.account !== undefined && { account: s.account }) };
     }
@@ -173,6 +177,8 @@ export function formatRef(ref: SourceRef | SinkRef): string {
       return `wa:${ref.chatJid}/${ref.messageId}`;
     case "freeagent-attachment":
       return `freeagent:attachment/${ref.id}`;
+    case "transit":
+      return `transit:${ref.id}`;
     case "drive-folder":
       return `drive:folder/${ref.parentId}${accountSuffix(ref.account)}`;
     case "gmail-draft":

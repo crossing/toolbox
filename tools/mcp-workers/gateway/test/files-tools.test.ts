@@ -8,11 +8,13 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { fileUrl } from "../src/files/http";
 import { signToken, verifyToken } from "../src/files/signed";
 import { registerFileReadTools, registerFileWriteTools } from "../src/files/tools";
+import { StagingArea } from "../src/files/staging";
 import { FILE_CAPS } from "../src/files/types";
 import { SERVICES, type GatewayToolContext } from "../src/registry";
 import { registerRelayTools } from "../src/relay";
 import { bytes, fakeGoogle, fakeVault, type GCall } from "./files-fake";
 import { makeGrantStore } from "./grantfake";
+import { fakeBucket } from "./r2fake";
 
 const KEY = "test-files-url-key-not-a-secret";
 // One grant store for the file: tokens are minted by the harness and read
@@ -49,6 +51,7 @@ function harness(opts: {
   }));
   const resolved: [string, string | undefined][] = [];
   const audits: string[] = [];
+  const staging = new StagingArea(fakeBucket().bucket, "owner@example.com");
   const ctx = {
     email: "owner@example.com",
     canWrite: opts.canWrite ?? true,
@@ -62,6 +65,8 @@ function harness(opts: {
     async freeagentClient() {
       throw new Error("no freeagent scripted");
     },
+    staging: () => staging,
+    accountOrigin: async (service: string, account?: string) => `google:${account ?? `default-${service}`}`,
     transitCache: fakeVault(),
     async signFileUrl(req: Parameters<GatewayToolContext["signFileUrl"]>[0]) {
       const { token, grant } = await signToken(KEY, grants, { ...req, userId: "owner@example.com" });
@@ -92,7 +97,7 @@ function harness(opts: {
     }
     return { isError: result.isError === true, text, body };
   };
-  return { call, drive, gmail, resolved, audits };
+  return { call, drive, gmail, resolved, audits, staging };
 }
 
 async function tokenPayload(url: string, method: "GET" | "PUT") {
@@ -162,7 +167,7 @@ describe("file_transfer", () => {
     expect(resolved).toEqual([]);
   });
 
-  it("moves a _Transit upload into a PARA folder, keeping its id", async () => {
+  it("moves a file left in the old Drive _Transit folder, keeping its id", async () => {
     const { call, drive } = harness({
       drive: (c) => {
         if (c.op === "getJson" && c.url === `${DRIVE_FILES}/FAKEfile01`) {
@@ -217,26 +222,26 @@ describe("file_transfer", () => {
 });
 
 describe("file_upload_url", () => {
-  it("creates a _Transit placeholder and signs a single PUT onto it", async () => {
-    const { call, drive } = harness({
-      drive: (c) => (c.op === "sendJson" && c.method === "POST" ? { id: "FAKEupload01" } : undefined),
-    });
+  it("signs a single PUT for a new staged file, touching no linked account", async () => {
+    const { call, resolved, staging } = harness();
     const { isError, body } = await call("file_upload_url", { name: "2026-10-03 scan.pdf", mime_type: PDF, size: 2048 });
     expect(isError).toBe(false);
-    const create = drive.calls.find((c) => c.op === "sendJson")!;
-    expect(create.body).toEqual({ name: "2026-10-03 scan.pdf", mimeType: PDF, parents: ["FAKEtransit01"] });
-    expect(body).toMatchObject({ ref: "drive:FAKEupload01", method: "PUT", max_bytes: 2048 });
+    expect(body).toMatchObject({ ref: expect.stringMatching(/^transit:[0-9a-f]{32}$/), method: "PUT", max_bytes: 2048 });
     expect(body.curl).toBe(`curl -T <path> "${body.url as string}"`);
     expect(Date.parse(body.expires_at as string)).toBeGreaterThan(Date.now());
+    expect(resolved).toEqual([]);
 
-    const payload = await tokenPayload(body.url as string, "PUT");
-    expect(payload).toMatchObject({
+    expect(await tokenPayload(body.url as string, "PUT")).toMatchObject({
       userId: "owner@example.com",
       account: null,
       method: "PUT",
-      target: "FAKEupload01",
+      target: body.ref,
+      upload: { name: "2026-10-03 scan.pdf", mimeType: PDF },
       maxBytes: 2048,
     });
+    // Until the upload there is no file, rather than an empty one.
+    expect((await call("file_stat", { ref: body.ref })).text).toContain("nothing is staged");
+    await expect(staging.stat((body.ref as string).slice(8))).rejects.toMatchObject({ status: 404 });
   });
 
   it("refuses a size over the signed-PUT ceiling before touching Drive", async () => {
@@ -303,28 +308,32 @@ describe("file_download_url", () => {
     throw new Error(`unscripted gmail call ${c.url}`);
   };
 
-  it("stages a Gmail attachment into _Transit and signs a GET for the copy", async () => {
-    const { call, drive, audits } = harness({
-      gmail: gmailScript,
-      drive: (c) => {
-        if (c.op === "startResumableUpload") return "https://upload.example/session";
-        if (c.op === "uploadToSession") return { id: "FAKEstaged01", name: "invoice.pdf", size: "7" };
-        return undefined;
-      },
-    });
-    const { isError, body } = await call("file_download_url", { ref: "gmail:FAKEMSG01/FAKEATT01" });
+  it("stages a Gmail attachment and signs a GET for the copy", async () => {
+    const { call, drive, audits, staging } = harness({ gmail: gmailScript });
+    const { isError, body } = await call("file_download_url", { ref: "gmail:FAKEMSG01/FAKEATT01?account=work@example.com" });
     expect(isError).toBe(false);
     expect(body).toMatchObject({
-      ref: "drive:FAKEstaged01",
-      source: "gmail:FAKEMSG01/FAKEATT01",
+      ref: expect.stringMatching(/^transit:[0-9a-f]{32}$/),
+      source: "gmail:FAKEMSG01/FAKEATT01?account=work@example.com",
       staged: true,
       name: "invoice.pdf",
       size: 7,
     });
-    const upload = drive.calls.find((c) => c.op === "startResumableUpload")!;
-    expect(upload.body).toMatchObject({ parents: ["FAKEtransit01"] });
-    expect(await tokenPayload(body.url as string, "GET")).toMatchObject({ target: "FAKEstaged01", maxBytes: 7 });
-    expect(audits).toEqual(["file_download_url: staged gmail:FAKEMSG01/FAKEATT01 -> drive:FAKEstaged01"]);
+    expect(await tokenPayload(body.url as string, "GET")).toMatchObject({ account: null, target: body.ref, maxBytes: 7 });
+    expect((await staging.stat((body.ref as string).slice(8))).origin).toBe("google:work@example.com");
+    expect(audits).toEqual([`file_download_url: staged ${body.source as string} -> ${body.ref as string}`]);
+    expect(drive.calls).toEqual([]);
+  });
+
+  it("serves a staged file as it is, without staging again or the write grant", async () => {
+    const { call, staging, audits } = harness({ canWrite: false });
+    const id = "0a".repeat(16);
+    await staging.put(id, { name: "scan.pdf", mimeType: PDF, size: 3 }, bytes("abc"));
+    const { body } = await call("file_download_url", { ref: `transit:${id}` });
+    expect(body).toMatchObject({ ref: `transit:${id}`, name: "scan.pdf", mimeType: PDF, size: 3 });
+    expect(body.staged).toBeUndefined();
+    expect(await tokenPayload(body.url as string, "GET")).toMatchObject({ account: null, target: `transit:${id}` });
+    expect(audits).toEqual([]);
   });
 
   it("refuses to stage without the write grant", async () => {
@@ -340,7 +349,7 @@ describe("file_download_url", () => {
     const { call, drive } = harness({ canWrite: false });
     const { isError, text } = await call("file_download_url", { ref: "freeagent:attachment/12345" });
     expect(isError).toBe(true);
-    expect(text).toContain("freeagent: ref stages it in Drive");
+    expect(text).toContain("freeagent: ref stages a copy");
     expect(text).not.toContain("gmail");
     expect(drive.calls).toEqual([]);
   });
@@ -377,7 +386,7 @@ describe("files service", () => {
     const byName = new Map(tools.map((t) => [t.name, t]));
     expect([...byName.keys()].sort()).toEqual(["file_download_url", "file_stat", "file_transfer", "file_upload_url"]);
     expect(byName.get("file_stat")!.annotations?.readOnlyHint).toBe(true);
-    // Staging a gmail:/wa: ref writes to Drive, so it must not invite auto-approval.
+    // Staging a gmail:/wa: ref keeps a copy, so it must not invite auto-approval.
     expect(byName.get("file_download_url")!.annotations?.readOnlyHint).toBe(false);
     expect(byName.get("file_transfer")!.annotations?.readOnlyHint).toBe(false);
     // Every write tool also requires `caller`, added by auditedServer.
@@ -394,8 +403,6 @@ describe("relay wrappers", () => {
     const drive = fakeGoogle((c) => {
       if (c.op === "startResumableUpload") return "https://upload.example/session";
       if (c.op === "uploadToSession") return { id: "FAKEsaved01", name: "saved", mimeType: PDF, size: String(c.size) };
-      // The _Transit lookup by name, for parent_id "_Transit".
-      if (c.op === "getJson" && c.url.endsWith("/files")) return { files: [{ id: "FAKEtransit01" }] };
       throw new Error(`unscripted drive call ${c.op}`);
     });
     const gmail = fakeGoogle(parts.gmail ?? (() => undefined));
@@ -406,7 +413,8 @@ describe("relay wrappers", () => {
         drive: async () => drive.client as never,
         gmail: async () => gmail.client as never,
         whatsapp: async () => parts.whatsapp as never,
-        vault: fakeVault(),
+        staging: () => new StagingArea(fakeBucket().bucket, "owner@example.com"),
+        origin: async () => "google:FAKE",
       },
     );
     const result = await tools.get(name)!(args, {});
@@ -430,7 +438,7 @@ describe("relay wrappers", () => {
   });
 
   it("drive_save_gmail_attachment resolves parent_id _Transit as file_transfer does", async () => {
-    const { result, drive } = await relay(
+    const { result, drive, body } = await relay(
       "drive_save_gmail_attachment",
       { message_id: "FAKEMSG01", attachment_id: "FAKEATT01", name: "invoice.pdf", parent_id: "_Transit" },
       {
@@ -441,7 +449,8 @@ describe("relay wrappers", () => {
       },
     );
     expect(result.isError).toBeFalsy();
-    expect(drive.calls.find((c) => c.op === "startResumableUpload")!.body).toMatchObject({ parents: ["FAKEtransit01"] });
+    expect(body).toMatchObject({ bytes: 7, relayed: true, ref: expect.stringMatching(/^transit:/) });
+    expect(drive.calls).toEqual([]);
   });
 
   it("drive_save_whatsapp_media streams past the old inline caps, to the Drive root by default", async () => {

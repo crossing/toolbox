@@ -9,6 +9,7 @@
 //            gmail:<messageId>/<attachmentId>[?account=]
 //            wa:<chatJid>/<messageId>
 //            freeagent:attachment/<attachmentId>
+//            transit:<id>                  (a staged file, staging.ts)
 //   sinks    drive:folder/<parentId>[?account=]   (parentId may be _Transit or root)
 //            gmail:draft/<draftId>[?account=]
 //            wa:send/<recipient>
@@ -46,6 +47,8 @@ export const FILE_CAPS = {
   freeagentAttachment: 5 * MB,
   /** Workers' request body limit on the Free/Pro plans. */
   signedPut: 100 * MB,
+  /** Nothing larger can arrive by upload, WhatsApp or Gmail; the bound keeps a big Drive file out of paid storage. */
+  transit: 100 * MB,
   /**
    * Drive's own ceiling on exporting a Google-native file. An export's size
    * is only known by doing it, so it is buffered, and read against the
@@ -78,14 +81,15 @@ export function enforceCap(size: number, cap: FileCap, what = "file"): void {
 
 // ---- refs -----------------------------------------------------------------
 
-/** The sentinel parent id for the `_Transit` staging folder; resolved per user. */
+/** The parent id that means the staging area (staging.ts) rather than a Drive folder. */
 export const TRANSIT_FOLDER = "_Transit";
 
 export type SourceRef =
   | { kind: "drive"; fileId: string; account?: string }
   | { kind: "gmail"; messageId: string; attachmentId: string; account?: string }
   | { kind: "wa"; chatJid: string; messageId: string }
-  | { kind: "freeagent-attachment"; id: string };
+  | { kind: "freeagent-attachment"; id: string }
+  | { kind: "transit"; id: string };
 
 export type FreeAgentTarget = "bill" | "explanation" | "expense";
 
@@ -102,7 +106,7 @@ export interface FileMeta {
   mimeType: string;
   /** Bytes. Known before the transfer for every source the gateway supports. */
   size: number;
-  /** Drive's md5Checksum, when the file is (or has become) a Drive file. */
+  /** The stored bytes' checksum, for a file in Drive or staged. */
   md5?: string;
   /** Set when the bytes are an export of a Google-native file: the native type it came from. */
   exportedFrom?: string;
@@ -132,6 +136,11 @@ export interface Source {
    * implement it.
    */
   dispose?(): Promise<void>;
+  /**
+   * The linked account the bytes belong to (staging.ts accountOrigin), so a
+   * staged copy can be deleted with it. Undefined when there is no such account.
+   */
+  origin?(): Promise<string | undefined>;
 }
 
 /** A sink takes either a stream or bytes a source already had to buffer. */
@@ -156,10 +165,10 @@ export interface Sink {
    * before the download.
    */
   precheck?(meta: FileMeta): Promise<void>;
-  put(meta: FileMeta, body: SinkBody): Promise<SinkResult>;
+  put(meta: FileMeta, body: SinkBody, source?: Source): Promise<SinkResult>;
   /**
-   * Server-side path for a Source with driveFileId: copy it (or, out of
-   * `_Transit` into a Drive folder, move it, keeping the file id). Only Drive
+   * Server-side path for a Source with driveFileId: copy it (or, out of the
+   * old Drive `_Transit` folder, move it, keeping the file id). Only Drive
    * sinks implement it; the transfer falls back to open() + put() otherwise.
    */
   fromDrive?(fileId: string, account: string | undefined, meta: FileMeta, inTransit: boolean): Promise<SinkResult>;

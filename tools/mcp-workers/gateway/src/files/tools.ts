@@ -3,8 +3,8 @@
 //
 //   file_stat          name, type, size of a source ref; nothing moves
 //   file_transfer      any source ref to any sink ref, server-side
-//   file_upload_url    a signed PUT URL onto a fresh `_Transit` file, for a sandbox to curl into
-//   file_download_url  a signed GET URL for a ref; non-Drive refs are staged into `_Transit` first
+//   file_upload_url    a signed PUT URL into the staging area, for a sandbox to curl into
+//   file_download_url  a signed GET URL for a ref; gmail:, wa: and freeagent: refs are staged first
 //
 // Accounts follow the refs: `?account=` on a ref wins, otherwise each
 // service's own pin on the management page, exactly as ctx.googleClient
@@ -13,13 +13,13 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { attachExportFor, DRIVE } from "../drive";
+import { attachExportFor } from "../drive";
 import type { GatewayToolContext } from "../registry";
 import { asError, needsConfirm, READ_ONLY, run, WRITE } from "../toolutil";
 import { fileUrlTarget } from "./http";
 import { formatRef, parseSinkRef, parseSourceRef } from "./refs";
 import { getDriveFileMeta, makeSource, type FileContext } from "./sources";
-import { ensureTransitFolder } from "./transit";
+import { newStagedId, STAGED_DAYS } from "./staging";
 import { transfer } from "./transfer";
 import { enforceCap, FileError, FILE_CAPS, TRANSIT_FOLDER, type SinkRef, type SourceRef } from "./types";
 
@@ -30,12 +30,14 @@ export function fileContextFor(ctx: GatewayToolContext): FileContext {
     gmail: (account) => ctx.googleClient("gmail", account),
     whatsapp: () => ctx.whatsappBridge(),
     freeagent: () => ctx.freeagentClient(),
+    staging: () => ctx.staging(),
+    origin: (service, account) => ctx.accountOrigin(service, account),
     vault: ctx.transitCache,
   };
 }
 
 const SOURCE_REFS =
-  "Source refs: drive:<fileId> · gmail:<messageId>/<attachmentId> · wa:<chatJid>/<messageId> · freeagent:attachment/<id>. " +
+  "Source refs: drive:<fileId> · gmail:<messageId>/<attachmentId> · wa:<chatJid>/<messageId> · freeagent:attachment/<id> · transit:<id> (a staged file). " +
   "Append ?account=<label> to a drive: or gmail: ref to pick a linked account (gateway_list_accounts); " +
   "without it each service's default account is used.";
 
@@ -46,7 +48,7 @@ const SINK_REFS =
 const MB = 1024 * 1024;
 const capsLine =
   `Caps: Gmail draft ${Math.round(FILE_CAPS.gmailDraftAttachments / MB)} MB, WhatsApp send ${Math.round(FILE_CAPS.whatsappSend / MB)} MB, ` +
-  `FreeAgent ${Math.round(FILE_CAPS.freeagentAttachment / MB)} MB, Gmail attachment read ${Math.round(FILE_CAPS.gmailAttachmentRead / MB)} MB; ` +
+  `FreeAgent ${Math.round(FILE_CAPS.freeagentAttachment / MB)} MB, _Transit ${Math.round(FILE_CAPS.transit / MB)} MB, Gmail attachment read ${Math.round(FILE_CAPS.gmailAttachmentRead / MB)} MB; ` +
   "Drive targets are streamed. A file over a cap is refused before any bytes move.";
 
 function curlFor(method: "GET" | "PUT", url: string): string {
@@ -82,13 +84,14 @@ export function registerFileReadTools(server: McpServer, ctx: GatewayToolContext
       description:
         "A signed URL that downloads one file with plain curl, for a sandbox that cannot call MCP tools with bytes. " +
         `Returns {ref, url, expires_at, curl}; run the curl line with <path> replaced. The URL is a bearer credential valid for 15 minutes — do not paste it anywhere public. ${SOURCE_REFS} ` +
-        "Drive files are served directly (Docs/Slides as PDF, Sheets as xlsx). Any other ref (gmail:, wa:, freeagent:attachment/) is first copied into the Drive _Transit folder (needs write access); the returned ref is that copy, which is trashed after 7 days. " +
+        "Drive files are served directly (Docs/Slides as PDF, Sheets as xlsx). transit: files are too. Any other ref (gmail:, wa:, freeagent:attachment/) is first copied into the _Transit staging area (needs write access); the returned ref is that copy, " +
+        `which is deleted for good after ${STAGED_DAYS} days. ` +
         "The sandbox must be allowed to reach the gateway host (egress allowlist).",
       inputSchema: z.object({ ref: z.string().describe("Source ref to download") }),
-      // Not read-only: a non-Drive ref (gmail:, wa:, freeagent:) is staged into Drive, which a
+      // Not read-only: a gmail:, wa: or freeagent: ref leaves a staged copy, which a
       // client auto-approving read-only tools must not do unasked. It stays
       // registered with the reads so a read-only session can still fetch
-      // drive: refs; the staging branch checks the write grant itself.
+      // drive: and transit: refs; the staging branch checks the write grant itself.
       annotations: WRITE,
     },
     async ({ ref }) =>
@@ -96,14 +99,13 @@ export function registerFileReadTools(server: McpServer, ctx: GatewayToolContext
         const parsed = parseSourceRef(ref);
         const files = fileContextFor(ctx);
         let staged = false;
-        let drive: { fileId: string; account?: string };
+        let served: SourceRef = parsed;
         let name: string;
         let mimeType: string;
         let size: number;
         let target: string;
 
         if (parsed.kind === "drive") {
-          drive = { fileId: parsed.fileId, ...(parsed.account !== undefined && { account: parsed.account }) };
           const meta = await getDriveFileMeta(await files.drive(parsed.account), parsed.fileId, parsed.account);
           name = meta.name;
           const native = meta.mimeType.startsWith("application/vnd.google-apps.");
@@ -115,33 +117,34 @@ export function registerFileReadTools(server: McpServer, ctx: GatewayToolContext
           // An export has no size until Drive renders it; the route skips the check for one.
           size = exportMime ? 0 : (meta.size ?? 0);
           target = fileUrlTarget(parsed.fileId, exportMime);
+        } else if (parsed.kind === "transit") {
+          ({ name, mimeType, size } = await makeSource(parsed, files).stat());
+          target = formatRef(parsed);
         } else {
-          // Staging writes a Drive file, so it needs the write grant even
-          // though this tool is otherwise a read.
+          // Staging keeps a copy, so it needs the write grant even though this
+          // tool is otherwise a read.
           if (!ctx.canWrite) {
-            throw new FileError(403, `downloading a ${parsed.kind.split("-")[0]}: ref stages it in Drive first, which needs write access; ask for a drive: ref instead`);
+            throw new FileError(403, `downloading a ${parsed.kind.split("-")[0]}: ref stages a copy first, which needs write access; ask for a drive: ref instead`);
           }
           const result = await transfer(parsed, { kind: "drive-folder", parentId: TRANSIT_FOLDER }, files);
           await ctx.audit("file_download_url", `staged ${result.from} -> ${result.ref ?? "?"}`, "ok").catch(() => {});
-          if (!result.ref) throw new FileError(502, "staging into _Transit returned no Drive file");
-          const landed = parseSourceRef(result.ref);
-          if (landed.kind !== "drive") throw new FileError(502, "staging into _Transit returned no Drive file");
-          drive = { fileId: landed.fileId };
+          if (!result.ref) throw new FileError(502, "staging returned no file");
+          served = parseSourceRef(result.ref);
           staged = true;
           name = result.name;
           mimeType = result.mimeType;
           size = result.size;
-          target = fileUrlTarget(landed.fileId);
+          target = result.ref;
         }
 
         const { url, expiresAt } = await ctx.signFileUrl({
-          account: drive.account ?? null,
+          account: parsed.kind === "drive" ? (parsed.account ?? null) : null,
           method: "GET",
           target,
           maxBytes: size,
         });
         return {
-          ref: formatRef({ kind: "drive", ...drive }),
+          ref: formatRef(served),
           ...(staged && { source: formatRef(parsed), staged: true }),
           name,
           mimeType,
@@ -161,9 +164,9 @@ export function registerFileWriteTools(server: McpServer, ctx: GatewayToolContex
       description:
         "Move a file from any source to any sink inside the gateway, without its bytes entering this conversation. " +
         `${SOURCE_REFS} ${SINK_REFS} ` +
-        "Drive to a Drive folder in the same account is server-side: a file in _Transit is moved (same file id — this is how an upload is ingested into a PARA folder), anything else copied. " +
+        "A transit: file sent to a Drive folder is filed: checked in Drive, then removed from staging (mode 'moved', new drive: ref) — this is how an upload is ingested into a PARA folder. Drive to a Drive folder in the same account is copied server-side. " +
         "Google Docs/Sheets/Slides are exported (PDF, xlsx) when the sink is not Drive. " +
-        `${capsLine} Sending to wa:send/ cannot be undone, so it needs confirm: true. Returns the new ref when the file landed in Drive.`,
+        `${capsLine} Sending to wa:send/ cannot be undone, so it needs confirm: true. Returns the new ref when the file landed in Drive or _Transit.`,
       inputSchema: z.object({
         from: z.string().describe("Source ref"),
         to: z.string().describe("Sink ref"),
@@ -209,12 +212,12 @@ export function registerFileWriteTools(server: McpServer, ctx: GatewayToolContex
     {
       description:
         "Get a signed URL a sandbox can upload one file to with plain curl, so its bytes never pass through this conversation. " +
-        "Creates an empty file named `name` in the Drive _Transit folder and returns {ref, url, method: 'PUT', expires_at, curl}; run the curl line with <path> replaced by the local file. " +
+        "The file lands in the _Transit staging area as `name`. Returns {ref, url, method: 'PUT', expires_at, curl}; run the curl line with <path> replaced by the local file. " +
         "The URL works once, for 15 minutes, and refuses a body larger than `size`; a failed upload needs a new URL. " +
-        `After the upload, \`ref\` (drive:<id>) works anywhere a source ref does — file_transfer it into a PARA folder to ingest it (a move, same id), or onward to Gmail, WhatsApp or FreeAgent. Files left in _Transit are trashed after 7 days. Ceiling ${Math.round(FILE_CAPS.signedPut / MB)} MB. ` +
+        `After the upload, \`ref\` (transit:<id>) works anywhere a source ref does — file_transfer it into a PARA folder to ingest it (it then gets a drive: ref), or onward to Gmail, WhatsApp or FreeAgent. It is not a Drive file, so drive_* tools and drive_attachments cannot see it. Files left in _Transit are deleted for good after ${STAGED_DAYS} days. Ceiling ${Math.round(FILE_CAPS.signedPut / MB)} MB. ` +
         "The sandbox must be allowed to reach the gateway host (egress allowlist).",
       inputSchema: z.object({
-        name: z.string().min(1).describe("File name in Drive — use 'YYYY-MM-DD <description>.<ext>'"),
+        name: z.string().min(1).describe("File name — use 'YYYY-MM-DD <description>.<ext>'"),
         mime_type: z.string().min(1).describe("e.g. application/pdf"),
         size: z.number().int().nonnegative().describe("Exact size in bytes (e.g. from `stat -c %s` or `wc -c`)"),
       }),
@@ -223,21 +226,16 @@ export function registerFileWriteTools(server: McpServer, ctx: GatewayToolContex
     async ({ name, mime_type, size }) =>
       run(async () => {
         enforceCap(size, "signedPut", `"${name}"`);
-        const files = fileContextFor(ctx);
-        // The default Drive account: that is where _Transit lives and what the
-        // expiry sweep cleans.
-        const drive = await files.drive();
-        const parent = await ensureTransitFolder(drive, files.vault);
-        const created = (await drive.sendJson(
-          "POST",
-          `${DRIVE}/files`,
-          { name, mimeType: mime_type, parents: [parent] },
-          { fields: "id,name,mimeType", supportsAllDrives: true },
-        )) as { id?: string };
-        if (!created.id) throw new FileError(502, "Drive created the upload target but returned no id");
-        const { url, expiresAt } = await ctx.signFileUrl({ account: null, method: "PUT", target: created.id, maxBytes: size });
+        const ref = formatRef({ kind: "transit", id: newStagedId() });
+        const { url, expiresAt } = await ctx.signFileUrl({
+          account: null,
+          method: "PUT",
+          target: ref,
+          upload: { name, mimeType: mime_type },
+          maxBytes: size,
+        });
         return {
-          ref: formatRef({ kind: "drive", fileId: created.id }),
+          ref,
           url,
           method: "PUT",
           expires_at: new Date(expiresAt).toISOString(),

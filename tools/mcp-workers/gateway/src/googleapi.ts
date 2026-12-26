@@ -101,11 +101,9 @@ export class GoogleClient {
   }
 
   /**
-   * Open a Drive resumable upload session and return its session URI. With
-   * `fileId` the session replaces that file's content (PATCH) — how a
-   * pre-created `_Transit` placeholder gets its bytes — otherwise it creates a
-   * new file from `metadata`. `query` belongs here, not on the upload: the
-   * `fields` given now shape the file JSON the final PUT returns.
+   * Open a Drive resumable upload session for a new file and return its session
+   * URI. `query` belongs here, not on the upload: the `fields` given now shape
+   * the file JSON the final PUT returns.
    *
    * The session URI is itself a credential (no auth header is needed to
    * upload to it), so it never leaves the Worker.
@@ -114,17 +112,16 @@ export class GoogleClient {
     metadata: Record<string, unknown>,
     mimeType: string,
     size?: number,
-    options: { fileId?: string; query?: QueryParams } = {},
+    options: { query?: QueryParams } = {},
   ): Promise<string> {
     const headers: Record<string, string> = {
       "content-type": "application/json; charset=UTF-8",
       "x-upload-content-type": mimeType,
     };
     if (size !== undefined) headers["x-upload-content-length"] = String(size);
-    const url = options.fileId ? `${DRIVE_RESUMABLE}/${encodeURIComponent(options.fileId)}` : DRIVE_RESUMABLE;
     const response = await this.doFetch(
-      options.fileId ? "PATCH" : "POST",
-      url,
+      "POST",
+      DRIVE_RESUMABLE,
       { supportsAllDrives: true, ...options.query, uploadType: "resumable" },
       { headers, body: JSON.stringify(metadata) },
     );
