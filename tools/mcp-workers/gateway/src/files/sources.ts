@@ -23,7 +23,7 @@
 
 import type { FreeAgentClient } from "../freeagentapi";
 import { attachExportFor, DRIVE, exportedFilename } from "../drive";
-import { GmailMcp, notOverMcp, type GmailClient } from "../gmailmcp";
+import { GmailMcp, type GmailClient } from "../gmailmcp";
 import { GMAIL, parsePayload, type GmailPart } from "../gmail";
 import { DriveMcp, DriveNotFoundError, type DriveClient } from "../drivemcp";
 import { GoogleApiError, type GoogleClient } from "../googleapi";
@@ -32,7 +32,7 @@ import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 import { formatRef } from "./refs";
 import type { StagingArea } from "./staging";
 import type { TransitCache } from "./transit";
-import { enforceCap, FileError, FILE_CAPS, readAll, type FileCap, type FileMeta, type OpenedFile, type Source, type SourceRef } from "./types";
+import { enforceCap, FileError, FILE_CAPS, readAll, type FileCap, type FileMeta, type OpenedFile, type SinkBody, type Source, type SourceRef } from "./types";
 
 /** Everything sources and sinks resolve through; built per tool call from the gateway context. */
 export interface FileContext {
@@ -237,7 +237,7 @@ class DriveSource implements Source {
 // ---- gmail ----------------------------------------------------------------
 
 class GmailSource implements Source {
-  private client?: Promise<GoogleClient>;
+  private client?: Promise<GmailClient>;
   private meta?: Promise<FileMeta>;
   /** The id to download by: the message's current one when it matched, else the ref's own. */
   private attachmentId: string;
@@ -255,11 +255,16 @@ class GmailSource implements Source {
     return this.ctx.origin("gmail", this.ref.account);
   }
 
-  private gmail(): Promise<GoogleClient> {
-    return (this.client ??= this.ctx.gmail(this.ref.account).then((gmail) => {
-      if (gmail instanceof GmailMcp) throw notOverMcp("download an attachment");
-      return gmail;
-    }));
+  /** Set when the account is reached over MCP, where the file comes by way of staging. */
+  private openStaged?: () => Promise<SinkBody>;
+
+  private anyGmail(): Promise<GmailClient> {
+    return (this.client ??= this.ctx.gmail(this.ref.account));
+  }
+
+  /** Only reached once loadMeta() has dealt with the other kind. */
+  private async gmail(): Promise<GoogleClient> {
+    return (await this.anyGmail()) as GoogleClient;
   }
 
   stat(): Promise<FileMeta> {
@@ -267,6 +272,12 @@ class GmailSource implements Source {
   }
 
   private async loadMeta(): Promise<FileMeta> {
+    const gmail = await this.anyGmail();
+    if (gmail instanceof GmailMcp) {
+      const { file, open } = await gmail.attachment(this.ref.messageId, this.ref.attachmentId);
+      this.openStaged = open;
+      return { name: file.name, mimeType: file.mimeType, size: file.size };
+    }
     let message: { payload?: GmailPart };
     try {
       message = (await (await this.gmail()).getJson(`${GMAIL}/messages/${encodeURIComponent(this.ref.messageId)}`, {
@@ -330,6 +341,10 @@ class GmailSource implements Source {
 
   async open(): Promise<OpenedFile> {
     const meta = await this.stat();
+    if (this.openStaged) {
+      const body = await this.openStaged();
+      return { meta, body: body instanceof Uint8Array ? bytesStream(body) : body };
+    }
     let data = this.prefetched;
     this.prefetched = undefined;
     if (data === undefined) {

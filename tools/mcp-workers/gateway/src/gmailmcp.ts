@@ -8,9 +8,11 @@
 //     them all (KEEP_NONE);
 //   - empty a field of a draft: an empty value means "keep what is there".
 
-import { FileError } from "./files/types";
+import type { StagedFile } from "./files/staging";
+import { FileError, type SinkBody } from "./files/types";
 import type { GoogleClient } from "./googleapi";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
+import type { MailFetch } from "./mailfetch";
 import { sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
 
 export type GmailClient = GoogleClient | GmailMcp;
@@ -137,7 +139,11 @@ function draftArgs(fields: DraftFields): Json {
 }
 
 export class GmailMcp {
-  constructor(private client: GoogleMcpClient) {}
+  /** `mail` fetches attachments; without it (a read-only connector) they are refused. */
+  constructor(
+    private client: GoogleMcpClient,
+    private mail?: MailFetch,
+  ) {}
 
   private async call(name: string, args: Json): Promise<Json> {
     try {
@@ -187,6 +193,19 @@ export class GmailMcp {
 
   async attachments(messageId: string): Promise<McpAttachment[]> {
     return attachmentsOf(await this.rawMessage(messageId, "PLAIN_TEXT"));
+  }
+
+  /** Google may hold this for the owner, as a send. */
+  forward(messageId: string, to: string, forwardText: string): Promise<unknown> {
+    return this.call("forward", { messageId, to: [to], forwardText });
+  }
+
+  /** One attachment, already in staging; the first of a message can take half a minute. */
+  async attachment(messageId: string, attachmentId: string): Promise<{ file: StagedFile; open(): Promise<SinkBody> }> {
+    const { mail } = this;
+    if (!mail) throw notOverMcp("download an attachment: the gateway has to forward the message to itself, which needs write access");
+    const file = await mail.attachment(this, messageId, attachmentId);
+    return { file, open: async () => (await mail.open(file.id)).body };
   }
 
   async thread(threadId: string) {

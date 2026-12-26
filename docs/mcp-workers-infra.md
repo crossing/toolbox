@@ -131,7 +131,8 @@ live only inside the Worker and die with it. Current names:
   `FREEAGENT_CLIENT_ID`, `FREEAGENT_CLIENT_SECRET`, `ALLOWED_COMPANY`,
   `VAULT_KEY`, `COOKIE_SECRET`, `FILES_URL_KEY`. Optional, and not in the
   manifest until the client exists: `GOOGLE_MCP_CLIENT_ID`,
-  `GOOGLE_MCP_CLIENT_SECRET` (see *The MCP client*)
+  `GOOGLE_MCP_CLIENT_SECRET` (see *The MCP client*), `ATTACHMENT_ADDRESS` and
+  `ATTACHMENT_SENDERS` (see *Gmail attachments by mail*)
 - `whatsapp-bridge`: none. It has no upstream OAuth and no HTTP surface; the
   WhatsApp session lives in its Durable Object and nowhere else.
 
@@ -296,7 +297,7 @@ The tools keep their names, arguments and results. Drive over the MCP server:
 
 Gmail over the MCP server:
 
-- attachments on received mail cannot be downloaded;
+- attachments on received mail are fetched by mail, see below;
 - drafts, labels and filters cannot be deleted, and Trash and Spam cannot be set
   as labels. The tools say so and change nothing;
 - an update drops every attachment a draft has unless they are all sent again,
@@ -309,6 +310,42 @@ Gmail over the MCP server:
   which need match. Google may leave results out; `omittedContent` says so;
 - nothing states which address a draft is sent from. Check it before relying on
   a "send mail as" default.
+
+### Gmail attachments by mail
+
+Google's MCP server lists attachments but has no tool to download them. It can
+forward a message with them, so the gateway has the message forwarded to
+`ATTACHMENT_ADDRESS`, an address of its own, and stages the files that arrive
+(`gateway/src/mailfetch.ts` asks, `gateway/src/attachmentmail.ts` receives).
+`gmail_get_attachment`, `file_transfer` and the save and attach tools use this
+for accounts reached over MCP; nobody else needs it.
+
+Set it up once:
+
+1. Pick a literal address with an unguessable local part on a domain or
+   subdomain that receives no other mail. Turning Email Routing on puts
+   Cloudflare's MX and SPF records on that name.
+2. Deploy the gateway, then in **Email Service → Email Routing** add a routing
+   rule: that address → **Send to a Worker** → `gateway-mcp`. No catch-all. The
+   rule is not in `wrangler.jsonc`, because this repo is public.
+3. Set `ATTACHMENT_ADDRESS`. If the Gmail account sends as another address, put
+   that one in `ATTACHMENT_SENDERS`.
+4. Ask an agent for an attachment. Google will want the send approved: check the
+   recipient on `/manage/approvals` and allow **that recipient** always, never
+   the whole tool.
+
+A mail is let in only with the one-time code of an open request, a DMARC pass
+found by Cloudflare, and From being that account or in `ATTACHMENT_SENDERS`.
+What to expect:
+
+- the first attachment of a message takes as long as the mail does. After 25
+  seconds the tool says to ask again; nothing is sent twice within 10 minutes;
+- files are kept like any staged file, 7 days, and reused for 6; unlinking the
+  account deletes them;
+- Email Routing refuses mail over 25 MiB as sent, about 18 MB of files;
+- every fetched message leaves a copy in Sent. The gateway does not remove it,
+  since trashing needs an approval each time;
+- a read-only connector cannot fetch attachments, as it takes a send.
 
 ### Consent screen (Google Auth Platform)
 

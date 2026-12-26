@@ -24,6 +24,8 @@ import {
   type AccountInfo,
   type ApprovalRow,
   type ApprovalStatus,
+  type MailFetchRow,
+  type MailFile,
   type AuditEntry,
   type CatalogConfig,
 } from "./vaultstore";
@@ -143,6 +145,30 @@ export class UserVault extends DurableObject<Env> {
 
   finishApproval(id: string, status: ApprovalStatus, ciphertext: string): void {
     this.store.finishApproval(id, status, ciphertext);
+  }
+
+  beginMailFetch(row: Pick<MailFetchRow, "codeHash" | "account" | "messageId" | "sentAt">, lostBefore: number): MailFetchRow | null {
+    return this.store.beginMailFetch(row, lostBefore);
+  }
+
+  getMailFetch(codeHash: string): MailFetchRow | null {
+    return this.store.getMailFetch(codeHash);
+  }
+
+  holdMailFetch(codeHash: string, approvalId: string): void {
+    this.store.holdMailFetch(codeHash, approvalId);
+  }
+
+  finishMailFetch(codeHash: string, files: MailFile[], now: number): boolean {
+    return this.store.finishMailFetch(codeHash, files, now);
+  }
+
+  failMailFetch(codeHash: string, error: string): void {
+    this.store.failMailFetch(codeHash, error);
+  }
+
+  dropMailFetch(codeHash: string): void {
+    this.store.dropMailFetch(codeHash);
   }
 
   appendAudit(entry: AuditEntry): void {
