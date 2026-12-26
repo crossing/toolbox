@@ -27,8 +27,9 @@ import {
   type OwnerProps,
 } from "@toolbox/mcp-shared";
 import { Approvals } from "./approvals";
+import { DriveMcp } from "./drivemcp";
 import { vaultFor, type Env } from "./env";
-import { fileUrl, googleClientForUser, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
+import { fileUrl, driveClientForUser, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
 import { signToken } from "./files/signed";
 import { FileError } from "./files/types";
 import { accountOrigin } from "./files/staging";
@@ -42,6 +43,7 @@ import {
   UpstreamError,
 } from "./google";
 import { GoogleClient } from "./googleapi";
+import { resolveGoogleAccount } from "./googleroute";
 import { GoogleMcpClient } from "./googlemcp";
 import { handleFreeagentLinkCallback, handleLinkCallback, handleManage, handleManageCallback } from "./manage";
 import {
@@ -124,6 +126,11 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
         url: approvalsUrl,
       }));
     },
+    driveClient: async (account) => {
+      await assertEnabled("drive");
+      const { via, label } = await resolveGoogleAccount(vault, "drive", account);
+      return via === "mcp" ? new DriveMcp(await ctx.googleMcpClient("drive", label)) : ctx.googleClient("drive", label);
+    },
     freeagentClient: async () => {
       await assertEnabled("freeagent");
       const acct = await vault.getAccountForService(FREEAGENT_ACCOUNT_SERVICE, "freeagent");
@@ -145,10 +152,13 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     listAccounts: async () => vault.listAccounts(),
     staging: () => stagingFor(env, email),
     accountOrigin: async (service, account) => {
-      const namespace = service === "freeagent" ? FREEAGENT_ACCOUNT_SERVICE : GOOGLE_ACCOUNT_SERVICE;
-      const acct = await vault.getAccountForService(namespace, service, account);
+      if (service !== "freeagent") {
+        const google = await resolveGoogleAccount(vault, service, account);
+        return accountOrigin(google.accountService, google.label);
+      }
+      const acct = await vault.getAccountForService(FREEAGENT_ACCOUNT_SERVICE, service, account);
       if (!acct) throw new NoLinkedAccountError(service, account);
-      return accountOrigin(namespace, acct.label);
+      return accountOrigin(FREEAGENT_ACCOUNT_SERVICE, acct.label);
     },
     transitCache: vault,
     signFileUrl: async (req) => {
@@ -331,7 +341,9 @@ async function sweepTransit(env: Env, now: number): Promise<void> {
     try {
       const vault = vaultFor(env, email);
       if (!(await vault.getSetting(transitCacheKey()))) continue;
-      const drive = await googleClientForUser(env, email, "drive");
+      const drive = await driveClientForUser(env, email);
+      // Over MCP every trashing waits for the owner; what is left there is theirs to clear.
+      if (drive instanceof DriveMcp) continue;
       for (const transitId of await listTransitFolders(drive)) {
         const report = await trashExpired(drive, transitId, now);
         if (report.trashed.length > 0 || report.failed.length > 0) {

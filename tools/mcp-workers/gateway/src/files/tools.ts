@@ -26,7 +26,7 @@ import { enforceCap, FileError, FILE_CAPS, TRANSIT_FOLDER, type SinkRef, type So
 /** The file layer's view of a session: each resolver asserts its own service is enabled. */
 export function fileContextFor(ctx: GatewayToolContext): FileContext {
   return {
-    drive: (account) => ctx.googleClient("drive", account),
+    drive: (account) => ctx.driveClient(account),
     gmail: (account) => ctx.googleClient("gmail", account),
     whatsapp: () => ctx.whatsappBridge(),
     freeagent: () => ctx.freeagentClient(),
@@ -49,7 +49,7 @@ const MB = 1024 * 1024;
 const capsLine =
   `Caps: Gmail draft ${Math.round(FILE_CAPS.gmailDraftAttachments / MB)} MB, WhatsApp send ${Math.round(FILE_CAPS.whatsappSend / MB)} MB, ` +
   `FreeAgent ${Math.round(FILE_CAPS.freeagentAttachment / MB)} MB, _Transit ${Math.round(FILE_CAPS.transit / MB)} MB, Gmail attachment read ${Math.round(FILE_CAPS.gmailAttachmentRead / MB)} MB; ` +
-  "Drive targets are streamed. A file over a cap is refused before any bytes move.";
+  "Drive targets are streamed, except for an account reached through Google's MCP server, which takes files up to 10 MB. A file over a cap is refused before any bytes move.";
 
 function curlFor(method: "GET" | "PUT", url: string): string {
   return method === "PUT" ? `curl -T <path> "${url}"` : `curl -o <path> "${url}"`;

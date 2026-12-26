@@ -6,6 +6,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { fetchDriveAttachment, multipartBody } from "./drive";
+import type { DriveClient, GetDriveClient } from "./drivemcp";
 import { partialFileContext } from "./files/sources";
 import { transfer } from "./files/transfer";
 import { GoogleApiError, type GoogleClient } from "./googleapi";
@@ -395,7 +396,7 @@ type DriveAttachment = z.infer<typeof DRIVE_ATTACHMENTS>[number];
 async function buildAttachments(
   inline: InlineAttachment[],
   fromDrive: DriveAttachment[],
-  opts: { getDrive: () => Promise<GoogleClient>; driveAccount?: string; budget: number; driveParam: string },
+  opts: { getDrive: () => Promise<DriveClient>; driveAccount?: string; budget: number; driveParam: string },
 ): Promise<{ built: OutgoingAttachment[]; totalBytes: number }> {
   const built: OutgoingAttachment[] = [];
   let totalBytes = 0;
@@ -442,7 +443,7 @@ async function buildAttachments(
 export function registerGmailWriteTools(
   server: McpServer,
   getClient: GetClient,
-  getDriveClient: GetClient,
+  getDriveClient: GetDriveClient,
 ): void {
   server.registerTool(
     "gmail_create_draft",

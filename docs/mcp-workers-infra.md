@@ -244,28 +244,52 @@ gateway's identity sign-in *and* its Gmail and Drive account linking.
 
 From 2027-02-01 Google's terms require agents to reach a consumer account
 through Google's MCP servers. The gateway does that for its clients: the
-`calendar_*` tools call `calendarmcp.googleapis.com` with grants from a second
-OAuth client, stored in the vault under the `google-mcp` namespace. The
-existing client keeps sign-in, Gmail and Drive.
+`calendar_*` tools, and the Drive ones for accounts switched over (below), call
+Google's servers with grants from a second OAuth client, stored in the vault
+under the `google-mcp` namespace. The existing client keeps sign-in, Gmail, and
+Drive for the other accounts.
 
 It sits in a separate Google Cloud project so that revoking one client's grant
 cannot take the other's with it. Setting it up:
 
-1. Enable `calendar-json.googleapis.com` and `calendarmcp.googleapis.com`.
+1. Enable `calendar-json.googleapis.com`, `calendarmcp.googleapis.com`,
+   `drive.googleapis.com` and `drivemcp.googleapis.com`.
 2. Consent screen: External, published to production, for the reason below.
 3. Scopes: `calendar.calendarlist.readonly`, `calendar.events.freebusy`,
-   `calendar.events.readonly`, `calendar.events`.
+   `calendar.events.readonly`, `calendar.events`, `drive.readonly`, `drive`.
 4. A Web application client, marked as used by an AI-powered agent, with
    redirect URI `https://mcp.xing.works/callback`.
 5. Put its id and secret in 1Password, add both names to
    `secrets.manifest.json`, and push them with `op-cf-secrets.sh gateway`.
-6. On `/manage`: **Link Google Calendar**, then enable the Google Calendar
-   service. It is off by default.
+6. On `/manage`: **Link for Google's MCP servers**, then enable the Google
+   Calendar service. It is off by default.
 
 Without the two secrets the link button is not shown and nothing else changes.
 Google makes the account's owner approve some actions: deletes always, and
-usually anything that reaches other people. The gateway cannot pass a prompt on
-yet, so Google refuses those calls and the tool says so.
+usually anything that reaches other people. Those wait on `/manage/approvals`.
+
+### Drive: REST or Google's MCP server
+
+Drive stays on REST until an account is switched. Under **Services** on
+`/manage`, the Google Drive row has a button for each account linked through
+both clients: **Use Google's MCP server**, and **Go back to REST** to undo it.
+An account linked before Drive's scopes were added has to be linked again first.
+A switched account whose MCP link is removed gives an error; it does not
+quietly return to REST. An account linked only through the MCP client needs no
+switch.
+
+The tools keep their names, arguments and results. Over the MCP server:
+
+- a file can be at most 10 MB in either direction (`googleMcp` in
+  `gateway/src/files/types.ts`). That is the gateway's own bound, not a
+  documented Google limit; raise it once a larger file has been seen to work;
+- `drive_update_file` cannot replace the content of a Google Doc or Sheet, and
+  takes the content and the name, description or folder in separate calls;
+- `drive_search` sorts by `modifiedTime` or `viewedByMeTime` only;
+- Drive reports no checksum, so a staged file is deleted only after it has been
+  read back and compared;
+- trashing always waits for approval, so the old `_Transit` folder is no longer
+  swept. Empty it by hand.
 
 ### Consent screen (Google Auth Platform)
 

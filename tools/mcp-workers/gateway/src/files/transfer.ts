@@ -11,7 +11,7 @@
 //      the read stops at it. Whatever stat() opened is released on refusal.
 //
 // Filing a staged file into Drive ends its staging: once Drive reports the
-// same checksum, the staged copy is deleted and the transfer counts as a move.
+// same checksum (or, over MCP, hands back the same bytes), the staged copy is deleted and the transfer counts as a move.
 //
 // Accounts are compared as given: a ref with no ?account= and one naming the
 // default account by label count as different, and fall to the streamed path.
@@ -19,6 +19,7 @@
 // accounts would fail on permissions anyway.
 
 import { exportedFilename } from "../drive";
+import { DriveMcp } from "../drivemcp";
 import { makeSink, type SinkOptions } from "./sinks";
 import { getDriveFileMeta, makeSource, type FileContext, type SourceOptions } from "./sources";
 import { findTransitFolder, isInTransit } from "./transit";
@@ -62,7 +63,7 @@ export async function transfer(
     const drive = await ctx.drive(source.driveAccount);
     const raw = await getDriveFileMeta(drive, source.driveFileId, source.driveAccount);
     // `_Transit` is the default account's alone, so a labelled source is never in it.
-    const transit = source.driveAccount === undefined ? await findTransitFolder(drive, ctx.vault) : null;
+    const transit = source.driveAccount === undefined && !(drive instanceof DriveMcp) ? await findTransitFolder(drive, ctx.vault) : null;
     const inTransit = isInTransit(raw.parents, transit);
     const meta = { name: opts.name ?? raw.name, mimeType: raw.mimeType, size: raw.size ?? 0, ...(raw.md5 && { md5: raw.md5 }) };
     const result = await sink.fromDrive(source.driveFileId, source.driveAccount, meta, inTransit);
@@ -106,8 +107,9 @@ export async function transfer(
  */
 async function unstage(id: string, staged: FileMeta, landed: SinkResult, ctx: FileContext): Promise<boolean> {
   const md5 = (landed.result as { md5Checksum?: string } | undefined)?.md5Checksum;
-  if (!md5 || !staged.md5) return false;
-  if (md5 !== staged.md5) {
+  const same = landed.verified ?? (md5 && staged.md5 ? md5 === staged.md5 : undefined);
+  if (same === undefined) return false;
+  if (!same) {
     throw new FileError(
       502,
       `Drive stored "${landed.name}" as ${landed.ref} with different content. Check and delete that file, then file transit:${id} again; it is still staged.`,

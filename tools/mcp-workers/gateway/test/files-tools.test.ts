@@ -57,7 +57,11 @@ function harness(opts: {
     canWrite: opts.canWrite ?? true,
     async googleClient(service: string, account?: string) {
       resolved.push([service, account]);
-      return (service === "drive" ? drive.client : gmail.client) as never;
+      return gmail.client as never;
+    },
+    async driveClient(account?: string) {
+      resolved.push(["drive", account]);
+      return drive.client as never;
     },
     async whatsappBridge() {
       return opts.whatsapp as never;

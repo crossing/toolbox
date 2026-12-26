@@ -55,6 +55,13 @@ export const FILE_CAPS = {
    * sink's cap when there is one, this when there is not.
    */
   driveExport: 10 * MB,
+  /**
+   * A Drive file through Google's MCP server, either way. It is base64 inside
+   * one JSON message, which the server may repeat as text, so Worker memory is
+   * the bound. Google documents no limit of its own; raise this once a larger
+   * file has been seen to go through.
+   */
+  googleMcp: 10 * MB,
 } as const;
 
 export type FileCap = keyof typeof FILE_CAPS;
@@ -151,6 +158,8 @@ export interface SinkResult {
   ref?: string;
   name: string;
   size: number;
+  /** The sink read the file back and it was what it was given. */
+  verified?: boolean;
   /** The upstream service's own answer (Drive file JSON, send result, ...). */
   result?: unknown;
 }

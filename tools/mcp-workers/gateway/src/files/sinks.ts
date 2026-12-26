@@ -17,6 +17,7 @@
 //                          attachment URLs reach the caller.
 
 import { DRIVE, FILE_FIELDS } from "../drive";
+import { DriveMcp, uploadBytes, type DriveClient } from "../drivemcp";
 import { draftAttachRoom, loadDraftForAttach, saveDraftWithAttachment, type DraftForAttach } from "../gmail";
 import { FREEAGENT_BASE_URL, FreeAgentApiError, sanitizeFreeagent } from "../freeagentapi";
 import { bytesToBase64 } from "../mime";
@@ -25,6 +26,7 @@ import { bridgeFailure, bytesStream, type FileContext } from "./sources";
 import { newStagedId } from "./staging";
 import { findTransitFolder } from "./transit";
 import {
+  enforceCap,
   FileError,
   readAll,
   TRANSIT_FOLDER,
@@ -51,14 +53,14 @@ export interface SinkOptions {
 /** Drive file JSON fields a Drive sink returns; md5 so a caller can verify the bytes. */
 export const DRIVE_RESULT_FIELDS = `${FILE_FIELDS},md5Checksum`;
 
-interface DriveFileJson {
+interface DriveResultJson {
   id?: string;
   name?: string;
   size?: string;
   md5Checksum?: string;
 }
 
-function driveResult(file: DriveFileJson, account: string | undefined, fallback: FileMeta): SinkResult {
+function driveResult(file: DriveResultJson, account: string | undefined, fallback: FileMeta): SinkResult {
   if (!file.id) throw new FileError(502, "Drive accepted the file but returned no id");
   return {
     ref: formatRef({ kind: "drive", fileId: file.id, ...(account !== undefined && { account }) }),
@@ -76,8 +78,28 @@ class DriveFolderSink implements Sink {
     private ctx: FileContext,
   ) {}
 
-  async put(meta: FileMeta, body: SinkBody): Promise<SinkResult> {
-    const drive = await this.ctx.drive(this.ref.account);
+  private client?: Promise<DriveClient>;
+
+  private drive(): Promise<DriveClient> {
+    return (this.client ??= this.ctx.drive(this.ref.account));
+  }
+
+  /** Over REST a file of any size streams through; over MCP it has to fit in one message. */
+  async precheck(meta: FileMeta): Promise<void> {
+    if ((await this.drive()) instanceof DriveMcp) enforceCap(meta.size, "googleMcp", `"${meta.name}"`);
+  }
+
+  async put(meta: FileMeta, body: SinkBody, source?: Source): Promise<SinkResult> {
+    const drive = await this.drive();
+    if (drive instanceof DriveMcp) {
+      const bytes = await readAll(body, "googleMcp", `"${meta.name}"`);
+      const file = await drive.create(uploadBytes({ name: meta.name, mimeType: meta.mimeType, parentId: this.ref.parentId }, bytes));
+      const result = driveResult(file, this.ref.account, { ...meta, size: bytes.byteLength });
+      // Only a staged file is deleted on the strength of this, so only one pays for it.
+      if (source?.ref.kind !== "transit") return result;
+      const verified = await drive.holds(file, bytes).catch(() => undefined);
+      return verified === undefined ? result : { ...result, verified };
+    }
     const stream = body instanceof Uint8Array ? bytesStream(body) : body;
     const size = body instanceof Uint8Array ? body.byteLength : meta.size;
     const session = await drive.startResumableUpload(
@@ -86,7 +108,7 @@ class DriveFolderSink implements Sink {
       size,
       { query: { fields: DRIVE_RESULT_FIELDS } },
     );
-    const file = (await drive.uploadToSession(session, stream, size)) as DriveFileJson;
+    const file = (await drive.uploadToSession(session, stream, size)) as DriveResultJson;
     return driveResult(file, this.ref.account, meta);
   }
 
@@ -99,8 +121,9 @@ class DriveFolderSink implements Sink {
    * hidden in the PARA folder until Drive purged it.
    */
   async fromDrive(fileId: string, _account: string | undefined, meta: FileMeta, inTransit: boolean): Promise<SinkResult> {
-    const drive = await this.ctx.drive(this.ref.account);
+    const drive = await this.drive();
     const parent = this.ref.parentId;
+    if (drive instanceof DriveMcp) return driveResult(await drive.copy(fileId, parent, meta.name), this.ref.account, meta);
     const id = encodeURIComponent(fileId);
     if (inTransit) {
       const transit = await findTransitFolder(drive, this.ctx.vault);
@@ -115,7 +138,7 @@ class DriveFolderSink implements Sink {
           fields: DRIVE_RESULT_FIELDS,
           supportsAllDrives: true,
         },
-      )) as DriveFileJson;
+      )) as DriveResultJson;
       return driveResult(file, this.ref.account, meta);
     }
     const file = (await drive.sendJson(
@@ -123,7 +146,7 @@ class DriveFolderSink implements Sink {
       `${DRIVE}/files/${id}/copy`,
       { name: meta.name, parents: [parent] },
       { fields: DRIVE_RESULT_FIELDS, supportsAllDrives: true },
-    )) as DriveFileJson;
+    )) as DriveResultJson;
     return driveResult(file, this.ref.account, meta);
   }
 }

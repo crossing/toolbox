@@ -14,7 +14,7 @@ import { partialFileContext } from "./files/sources";
 import { transfer } from "./files/transfer";
 import { FileError } from "./files/types";
 import type { Env } from "./env";
-import type { GetClient } from "./gmail";
+import type { GetDriveClient } from "./drivemcp";
 import {
   ACCOUNT_PARAM,
   asError,
@@ -288,7 +288,7 @@ export function registerWhatsappReadTools(server: McpServer, bridge: () => Promi
 export function registerWhatsappWriteTools(
   server: McpServer,
   bridge: () => Promise<WhatsAppBridgeApi>,
-  getDriveClient: GetClient,
+  getDriveClient: GetDriveClient,
 ): void {
   server.registerTool(
     "whatsapp_send_message",

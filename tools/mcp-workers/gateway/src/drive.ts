@@ -11,9 +11,9 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { GoogleApiError, type GoogleClient } from "./googleapi";
-import type { GetClient } from "./gmail";
-import { bytesToBase64 } from "./mime";
+import { DriveMcp, DriveNotFoundError, type DriveClient, type GetDriveClient } from "./drivemcp";
+import { GoogleApiError } from "./googleapi";
+import { bytesToBase64, normalizeBase64 } from "./mime";
 import { ACCOUNT_PARAM, DESTRUCTIVE, needsConfirm, READ_ONLY, run, WRITE } from "./toolutil";
 
 export const DRIVE = "https://www.googleapis.com/drive/v3";
@@ -93,18 +93,21 @@ export interface DriveAttachment {
  * another identity is a confused deputy, not a convenience.
  */
 export async function fetchDriveAttachment(
-  client: GoogleClient,
+  client: DriveClient,
   fileId: string,
   opts: { accountHint: string; filename?: string; exportMimeType?: string; byteCap: number },
 ): Promise<DriveAttachment> {
   let meta: { name?: string; mimeType?: string; size?: string };
   try {
-    meta = (await client.getJson(`${DRIVE}/files/${fileId}`, {
-      fields: "id,name,mimeType,size",
-      supportsAllDrives: true,
-    })) as { name?: string; mimeType?: string; size?: string };
+    meta =
+      client instanceof DriveMcp
+        ? await client.get(fileId)
+        : ((await client.getJson(`${DRIVE}/files/${fileId}`, {
+            fields: "id,name,mimeType,size",
+            supportsAllDrives: true,
+          })) as { name?: string; mimeType?: string; size?: string });
   } catch (err) {
-    if (err instanceof GoogleApiError && err.status === 404) {
+    if (err instanceof DriveNotFoundError || (err instanceof GoogleApiError && err.status === 404)) {
       throw new GoogleApiError(
         404,
         `Drive file "${fileId}" was not found in ${opts.accountHint}. It may belong to another linked account — ` +
@@ -126,7 +129,10 @@ export async function fetchDriveAttachment(
   const sourceName = opts.filename ?? meta.name ?? fileId;
 
   if (nativeExport || (exportMime && (meta.mimeType ?? "").startsWith("application/vnd.google-apps"))) {
-    const buffer = await client.getRaw(`${DRIVE}/files/${fileId}/export`, { mimeType: exportMime! });
+    const buffer =
+      client instanceof DriveMcp
+        ? await client.download(fileId, { name: sourceName, exportMime: exportMime! })
+        : await client.getRaw(`${DRIVE}/files/${fileId}/export`, { mimeType: exportMime! });
     if (buffer.byteLength > opts.byteCap) {
       throw new GoogleApiError(413, `"${sourceName}" exports to ${buffer.byteLength} bytes; cap is ${opts.byteCap}`);
     }
@@ -143,7 +149,10 @@ export async function fetchDriveAttachment(
   if (declared > opts.byteCap) {
     throw new GoogleApiError(413, `"${sourceName}" is ${declared} bytes; cap is ${opts.byteCap}`);
   }
-  const buffer = await client.getRaw(`${DRIVE}/files/${fileId}`, { alt: "media", supportsAllDrives: true });
+  const buffer =
+    client instanceof DriveMcp
+      ? await client.download(fileId, { name: sourceName, ...(meta.size !== undefined && { size: declared }) })
+      : await client.getRaw(`${DRIVE}/files/${fileId}`, { alt: "media", supportsAllDrives: true });
   if (buffer.byteLength > opts.byteCap) {
     throw new GoogleApiError(413, `"${sourceName}" is ${buffer.byteLength} bytes; cap is ${opts.byteCap}`);
   }
@@ -155,8 +164,8 @@ export async function fetchDriveAttachment(
   };
 }
 
-export function bytesToText(buffer: ArrayBuffer): { text: string } | { base64: string } {
-  const bytes = new Uint8Array(buffer);
+export function bytesToText(buffer: ArrayBuffer | Uint8Array): { text: string } | { base64: string } {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   try {
     // workers-types requires both option fields.
     return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes) };
@@ -167,7 +176,7 @@ export function bytesToText(buffer: ArrayBuffer): { text: string } | { base64: s
   }
 }
 
-export function registerDriveReadTools(server: McpServer, getClient: GetClient): void {
+export function registerDriveReadTools(server: McpServer, getClient: GetDriveClient): void {
   server.registerTool(
     "drive_search",
     {
@@ -182,14 +191,13 @@ export function registerDriveReadTools(server: McpServer, getClient: GetClient):
       annotations: READ_ONLY,
     },
     async ({ query, max_results, order_by, account }) =>
-      run(async () =>
-        (await getClient(account)).getJson(`${DRIVE}/files`, {
-          q: query,
-          pageSize: max_results ?? 20,
-          orderBy: order_by ?? "modifiedTime desc",
-          fields: `files(${FILE_FIELDS})`,
-        }),
-      ),
+      run(async () => {
+        const client = await getClient(account);
+        const pageSize = max_results ?? 20;
+        const orderBy = order_by ?? "modifiedTime desc";
+        if (client instanceof DriveMcp) return client.search({ ...(query && { query }), pageSize, orderBy });
+        return client.getJson(`${DRIVE}/files`, { q: query, pageSize, orderBy, fields: `files(${FILE_FIELDS})` });
+      }),
   );
 
   server.registerTool(
@@ -200,7 +208,10 @@ export function registerDriveReadTools(server: McpServer, getClient: GetClient):
       annotations: READ_ONLY,
     },
     async ({ file_id, account }) =>
-      run(async () => (await getClient(account)).getJson(`${DRIVE}/files/${file_id}`, { fields: FILE_FIELDS })),
+      run(async () => {
+        const client = await getClient(account);
+        return client instanceof DriveMcp ? client.get(file_id) : client.getJson(`${DRIVE}/files/${file_id}`, { fields: FILE_FIELDS });
+      }),
   );
 
   server.registerTool(
@@ -214,12 +225,16 @@ export function registerDriveReadTools(server: McpServer, getClient: GetClient):
     async ({ file_id, account }) =>
       run(async () => {
         const client = await getClient(account);
-        const meta = (await client.getJson(`${DRIVE}/files/${file_id}`, {
-          fields: "id,name,mimeType,size",
-        })) as { name?: string; mimeType?: string; size?: string };
+        const viaMcp = client instanceof DriveMcp;
+        const meta = (
+          viaMcp ? await client.get(file_id) : await client.getJson(`${DRIVE}/files/${file_id}`, { fields: "id,name,mimeType,size" })
+        ) as { name?: string; mimeType?: string; size?: string };
+        const name = meta.name ?? file_id;
         const exportMime = exportMimeFor(meta.mimeType ?? "");
         if (exportMime) {
-          const buffer = await client.getRaw(`${DRIVE}/files/${file_id}/export`, { mimeType: exportMime });
+          const buffer = viaMcp
+            ? await client.download(file_id, { name, exportMime })
+            : await client.getRaw(`${DRIVE}/files/${file_id}/export`, { mimeType: exportMime });
           if (buffer.byteLength > READ_BYTE_CAP) {
             throw new GoogleApiError(413, `export is ${buffer.byteLength} bytes; cap is ${READ_BYTE_CAP}`);
           }
@@ -229,7 +244,9 @@ export function registerDriveReadTools(server: McpServer, getClient: GetClient):
         if (size > READ_BYTE_CAP) {
           throw new GoogleApiError(413, `file is ${size} bytes; cap is ${READ_BYTE_CAP}`);
         }
-        const buffer = await client.getRaw(`${DRIVE}/files/${file_id}`, { alt: "media" });
+        const buffer = viaMcp
+          ? await client.download(file_id, { name, ...(meta.size !== undefined && { size }) })
+          : await client.getRaw(`${DRIVE}/files/${file_id}`, { alt: "media" });
         return { name: meta.name, mimeType: meta.mimeType, ...bytesToText(buffer) };
       }),
   );
@@ -265,7 +282,35 @@ export function multipartBody(
   return { contentType: `multipart/related; boundary=${boundary}`, body };
 }
 
-export function registerDriveWriteTools(server: McpServer, getClient: GetClient): void {
+/**
+ * Google may hold either half of an update for approval, and only that half is
+ * repeated afterwards. So a call that would need two is refused, rather than
+ * left half done with nothing to say so.
+ */
+async function updateOverMcp(
+  client: DriveMcp,
+  fileId: string,
+  change: { name?: string; description?: string; add?: string; remove?: string; text?: string; base64?: string; mimeType?: string },
+): Promise<unknown> {
+  const { name, description, add, remove, text, base64, mimeType } = change;
+  const details = name !== undefined || description !== undefined || add !== undefined;
+  const content = text !== undefined || base64 !== undefined;
+  if (details && content) {
+    throw new GoogleApiError(400, "this account is reached through Google's MCP server, which needs two calls for this: one for the name, description or folder, and one for the content");
+  }
+  if (content) return client.replaceContent(fileId, { ...(text !== undefined && { text }), ...(base64 !== undefined && { base64 }), ...(mimeType && { mimeType }) });
+  if (details) {
+    return client.update(fileId, {
+      ...(name !== undefined && { name }),
+      ...(description !== undefined && { description }),
+      ...(add !== undefined && { parentId: add }),
+    });
+  }
+  if (remove) throw new GoogleApiError(400, "a file can only be moved, not taken out of its folder: pass add_parent_id for where it should go");
+  throw new GoogleApiError(400, "nothing to update — pass name, parents, content or base64");
+}
+
+export function registerDriveWriteTools(server: McpServer, getClient: GetDriveClient): void {
   server.registerTool(
     "drive_create_file",
     {
@@ -290,6 +335,15 @@ export function registerDriveWriteTools(server: McpServer, getClient: GetClient)
           throw new GoogleApiError(400, "pass content or base64, not both");
         }
         const client = await getClient(account);
+        if (client instanceof DriveMcp) {
+          return client.create({
+            name,
+            ...(parent_id && { parentId: parent_id }),
+            ...(mime_type && { mimeType: mime_type }),
+            ...(content !== undefined && { text: content }),
+            ...(base64 !== undefined && { base64: normalizeBase64(base64) }),
+          });
+        }
         const metadata: Record<string, unknown> = { name };
         if (parent_id) metadata.parents = [parent_id];
         if (content === undefined && base64 === undefined) {
@@ -335,6 +389,16 @@ export function registerDriveWriteTools(server: McpServer, getClient: GetClient)
           throw new GoogleApiError(400, "pass content or base64, not both");
         }
         const client = await getClient(account);
+        if (client instanceof DriveMcp) {
+          return updateOverMcp(client, file_id, {
+            ...(name !== undefined && { name }),
+            ...(description !== undefined && { description }),
+            ...(add_parent_id && { add: add_parent_id }),
+            ...(remove_parent_id && { remove: remove_parent_id }),
+            ...(content !== undefined && { text: content }),
+            ...(base64 !== undefined && { base64: normalizeBase64(base64), mimeType: mime_type }),
+          });
+        }
         let result: unknown = null;
         if (name !== undefined || description !== undefined || add_parent_id || remove_parent_id) {
           const metadata: Record<string, unknown> = {};
@@ -377,9 +441,11 @@ export function registerDriveWriteTools(server: McpServer, getClient: GetClient)
     },
     async ({ file_id, confirm, account }) => {
       if (confirm !== true) return needsConfirm();
-      return run(async () =>
-        (await getClient(account)).sendJson("PATCH", `${DRIVE}/files/${file_id}`, { trashed: true }, { fields: FILE_FIELDS }),
-      );
+      return run(async () => {
+        const client = await getClient(account);
+        if (client instanceof DriveMcp) return client.trash(file_id);
+        return client.sendJson("PATCH", `${DRIVE}/files/${file_id}`, { trashed: true }, { fields: FILE_FIELDS });
+      });
     },
   );
 }

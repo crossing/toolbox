@@ -41,18 +41,22 @@ export const GOOGLE_WRITE_SCOPES = [
   "https://www.googleapis.com/auth/drive",
 ];
 
-// The same split for the MCP client: the scopes Google lists for its Calendar server.
+// The same split for the MCP client: what Google lists for its Calendar and
+// Drive servers, except that Drive writes take the full scope. drive.file would
+// only reach files this app created.
 export const GOOGLE_MCP_READ_SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
   "https://www.googleapis.com/auth/calendar.events.freebusy",
   "https://www.googleapis.com/auth/calendar.events.readonly",
+  "https://www.googleapis.com/auth/drive.readonly",
 ];
 
 export const GOOGLE_MCP_WRITE_SCOPES = [
   ...GOOGLE_MCP_READ_SCOPES,
   "https://www.googleapis.com/auth/calendar.events",
+  "https://www.googleapis.com/auth/drive",
 ];
 
 const WRITE_ONLY_SCOPES = new Set(
