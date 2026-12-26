@@ -26,9 +26,10 @@ import {
   type OwnerProps,
 } from "@toolbox/mcp-shared";
 import { vaultFor, type Env } from "./env";
-import { fileUrl, googleClientForUser, grantStoreFor, handleFilesRequest, pinDriveAccount } from "./files/http";
+import { fileUrl, googleClientForUser, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
 import { signToken } from "./files/signed";
 import { FileError } from "./files/types";
+import { accountOrigin } from "./files/staging";
 import { listTransitFolders, transitCacheKey, trashExpired } from "./files/transit";
 import { FreeAgentClient } from "./freeagentapi";
 import {
@@ -125,6 +126,13 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     sendSms: async (sendId, peer, body) =>
       dispatchSms(env, peer, body, dlrUrl(env, env.PUBLIC_ORIGIN ?? "", sendId)),
     listAccounts: async () => vault.listAccounts(),
+    staging: () => stagingFor(env, email),
+    accountOrigin: async (service, account) => {
+      const namespace = service === "freeagent" ? FREEAGENT_ACCOUNT_SERVICE : GOOGLE_ACCOUNT_SERVICE;
+      const acct = await vault.getAccountForService(namespace, service, account);
+      if (!acct) throw new NoLinkedAccountError(service, account);
+      return accountOrigin(namespace, acct.label);
+    },
     transitCache: vault,
     signFileUrl: async (req) => {
       // Checked here rather than left to signToken, so the model is told
@@ -132,7 +140,7 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
       if (!env.FILES_URL_KEY || !env.PUBLIC_ORIGIN) {
         throw new FileError(503, "signed file URLs are not configured on this gateway (FILES_URL_KEY / PUBLIC_ORIGIN)");
       }
-      const account = await pinDriveAccount(vault, req.account);
+      const account = isStagedTarget(req.target) ? null : await pinDriveAccount(vault, req.account);
       const { token, grant } = await signToken(env.FILES_URL_KEY, grantStoreFor(env), {
         ...req,
         account,
@@ -289,11 +297,11 @@ const oauthProvider = new OAuthProvider({
 });
 
 /**
- * The daily `_Transit` sweep (wrangler.jsonc cron). Durable Objects cannot be
+ * The daily sweep of the old Drive `_Transit` folder (wrangler.jsonc cron;
+ * files/transit.ts says when it can go). Durable Objects cannot be
  * enumerated, so the allowlist is the list of users; a user whose vault has
  * never cached a `_Transit` id has never staged a file and costs no Drive
- * call. `_Transit` lives only in the default Drive account (refs.ts refuses
- * a labelled one); every root-level `_Transit` there is swept, not just the
+ * call. The folder is only ever in the default Drive account; every root-level `_Transit` there is swept, not just the
  * cached one, so a duplicate left by a find-or-create race still empties.
  * One user's failure is logged and the sweep moves on.
  */

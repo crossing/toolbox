@@ -10,11 +10,14 @@ import { contentDisposition, fileUrl, grantShardName, grantStoreFor, handleFiles
 import { claimGrant, getGrant, putGrant, signToken, type SignRequest } from "../src/files/signed";
 import { FILE_CAPS } from "../src/files/types";
 import { TokenBroker, type AccessTokenOptions, type TokenService } from "../src/tokencache";
+import { stagingFor } from "../src/files/http";
+import { fakeBucket } from "./r2fake";
 import { makeFakeSql, type FakeSql } from "./sqlfake";
 
 const FILES_KEY = "fake-files-url-key";
 const VAULT_KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 const USER = "owner@example.test";
+const STAGED = `transit:${"0a".repeat(16)}`;
 const SESSION = "https://upload.example.test/session?upload_id=FAKEsession01";
 const DRIVE = "https://www.googleapis.com/drive/v3/files";
 
@@ -57,6 +60,7 @@ interface Call {
 
 interface Harness {
   env: Env;
+  objects: ReturnType<typeof fakeBucket>["objects"];
   calls: Call[];
   call(request: Request): Promise<Response>;
 }
@@ -81,12 +85,14 @@ async function harness(
     getAccountForService: async () => (opts.linked === false ? null : { label: USER, ciphertext }),
     accessToken: (service: TokenService, label: string, o?: AccessTokenOptions) => broker!.accessToken(service, label, o),
   };
+  const { bucket, objects } = fakeBucket();
   const env = {
     FILES_URL_KEY: FILES_KEY,
     ALLOWED_EMAILS: opts.allowed ?? `other@example.test, ${USER.toUpperCase()}`,
     VAULT_KEY,
     GWS_CLIENT_ID: "fake-client",
     GWS_CLIENT_SECRET: "fake-secret",
+    TRANSIT_BUCKET: bucket,
     USER_VAULT: vaultNamespace(vault),
   } as unknown as Env;
 
@@ -98,10 +104,6 @@ async function harness(
       if (url.hostname === "oauth2.googleapis.com") {
         return Response.json({ access_token: "fake-access", expires_in: 3600 });
       }
-      if (c.url.startsWith(SESSION)) {
-        return Response.json({ id: "FAKEfile01", name: "upload.pdf", mimeType: "application/pdf", size: String(c.body?.length ?? 0), md5Checksum: "fakemd5" });
-      }
-      if (url.pathname.startsWith("/upload/")) return new Response(null, { headers: { location: SESSION } });
       if (url.searchParams.get("alt") === "media") return new Response("file bytes");
       if (url.pathname.endsWith("/export")) return new Response("%PDF-fake");
       if (url.pathname.endsWith("/FAKEdoc01")) {
@@ -116,7 +118,7 @@ async function harness(
     return respond(c);
   };
   broker = new TokenBroker(accounts, env, fetcher);
-  return { env, calls, call: async (request) => (await handleFilesRequest(request, env, { fetcher }))! };
+  return { env, objects, calls, call: async (request) => (await handleFilesRequest(request, env, { fetcher }))! };
 }
 
 async function token(overrides: Partial<SignRequest> = {}, now?: () => number): Promise<string> {
@@ -276,6 +278,33 @@ describe("GET", () => {
     }
   });
 
+  it("serves a staged file with Drive switched off and no account linked", async () => {
+    const h = await harness({ driveEnabled: false, linked: false });
+    await stagingFor(h.env, USER).put(STAGED.slice(8), { name: "scan é.pdf", mimeType: "application/pdf", size: 3 }, new TextEncoder().encode("abc"));
+    const t = await token({ target: STAGED, maxBytes: 3 });
+    const res = await h.call(new Request(url(t)));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("abc");
+    expect(res.headers.get("content-type")).toBe("application/pdf");
+    expect(res.headers.get("content-length")).toBe("3");
+    expect(res.headers.get("content-disposition")).toContain("attachment;");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const head = await h.call(new Request(url(t), { method: "HEAD" }));
+    expect([head.status, await head.text(), head.headers.get("content-length")]).toEqual([200, "", "3"]);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("404s a staged file that has expired, or that another user staged", async () => {
+    const h = await harness();
+    const bytes = new TextEncoder().encode("abc");
+    const meta = { name: "a.pdf", mimeType: "application/pdf", size: 3 };
+    const get = async () => (await h.call(new Request(url(await token({ target: STAGED }))))).status;
+    await stagingFor(h.env, "other@example.test").put(STAGED.slice(8), meta, bytes);
+    expect(await get()).toBe(404);
+    await stagingFor(h.env, USER, () => Date.now() - 7 * 24 * 60 * 60 * 1000).put(STAGED.slice(8), meta, bytes);
+    expect(await get()).toBe(404);
+  });
+
   it("refuses when Drive is disabled or unlinked for the user", async () => {
     expect((await (await harness({ driveEnabled: false })).call(new Request(url(await token())))).status).toBe(403);
     expect((await (await harness({ linked: false })).call(new Request(url(await token())))).status).toBe(403);
@@ -292,33 +321,41 @@ describe("GET", () => {
 });
 
 describe("PUT", () => {
-  const putToken = (o: Partial<SignRequest> = {}, now?: () => number) => token({ method: "PUT", maxBytes: 1000, ...o }, now);
+  const upload = { name: "upload.pdf", mimeType: "application/pdf" };
+  const putToken = (o: Partial<SignRequest> = {}, now?: () => number) =>
+    token({ method: "PUT", target: STAGED, upload, maxBytes: 1000, ...o }, now);
+  const stored = (h: Harness) => [...h.objects.values()].map((o) => new TextDecoder().decode(o.bytes));
 
-  it("fills the placeholder through a resumable session and returns its drive ref", async () => {
-    const h = await harness();
-    const res = await h.call(put(await putToken({ account: "work@example.test" }), "hello upload"));
+  it("stores the upload under the granted name and type and returns its staged ref", async () => {
+    const h = await harness({ driveEnabled: false, linked: false });
+    const res = await h.call(put(await putToken(), "abc", { "content-type": "text/html" }));
     expect(res.status).toBe(200);
-    const body = (await res.json()) as Record<string, unknown>;
-    expect(body).toMatchObject({ ref: "drive:FAKEfile01?account=work@example.test", size: 12, md5: "fakemd5" });
-    // The session URI is a credential: it reaches Drive, never the client.
-    expect(JSON.stringify(body)).not.toContain("upload_id");
-    const start = h.calls.find((c) => c.url.includes("uploadType=resumable"))!;
-    expect(start.method).toBe("PATCH");
-    expect(new URL(start.url).pathname).toBe("/upload/drive/v3/files/FAKEfile01");
-    const upload = h.calls.find((c) => c.url === SESSION)!;
-    expect(upload.method).toBe("PUT");
-    expect(upload.body).toBe("hello upload");
+    expect(await res.json()).toMatchObject({ ref: STAGED, ...upload, size: 3, md5: "900150983cd24fb0d6963f7d28e17f72" });
+    expect(stored(h)).toEqual(["abc"]);
+    expect(h.calls).toHaveLength(0);
   });
 
-  it("works exactly once: a replay is refused with 410 and touches no Drive upload", async () => {
+  it("accepts an empty file", async () => {
+    const h = await harness();
+    expect((await h.call(put(await putToken(), ""))).status).toBe(200);
+    expect(stored(h)).toEqual([""]);
+  });
+
+  it("stores nothing when the body is not the length it declared", async () => {
+    const h = await harness();
+    const res = await h.call(put(await putToken(), "abc", { "content-length": "4" }));
+    expect(res.status).toBe(502);
+    expect(stored(h)).toEqual([]);
+  });
+
+  it("works exactly once: a replay is refused with 410 and changes nothing", async () => {
     const h = await harness();
     const t = await putToken();
     expect((await h.call(put(t, "first"))).status).toBe(200);
-    const uploads = h.calls.filter((c) => c.url === SESSION).length;
     const replay = await h.call(put(t, "second"));
     expect(replay.status).toBe(410);
     expect(await errorOf(replay)).toMatch(/already been used/);
-    expect(h.calls.filter((c) => c.url === SESSION).length).toBe(uploads);
+    expect(stored(h)).toEqual(["first"]);
   });
 
   it("lets exactly one of two concurrent PUTs through; the other gets 410", async () => {
@@ -326,15 +363,13 @@ describe("PUT", () => {
     const t = await putToken();
     const results = await Promise.all([h.call(put(t, "one")), h.call(put(t, "two"))]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 410]);
-    expect(h.calls.filter((c) => c.url === SESSION)).toHaveLength(1);
+    expect(stored(h)).toHaveLength(1);
   });
 
-  it("refuses a PUT whose account is no longer linked without burning the URL", async () => {
-    const t = await putToken({ account: "FAKE-unlinked" });
-    const gone = await (await harness({ linked: false })).call(put(t, "first"));
-    expect(gone.status).toBe(403);
-    // Re-linked, the same URL still works: the refusal came before the claim.
-    expect((await (await harness()).call(put(t, "second"))).status).toBe(200);
+  it("refuses a URL issued before staging moved to R2, which names a Drive placeholder", async () => {
+    const h = await harness();
+    expect((await h.call(put(await putToken({ target: "FAKEfile01", upload: undefined }), "x"))).status).toBe(410);
+    expect(h.calls).toHaveLength(0);
   });
 
   it("refuses a PUT URL past its expiry with 410 even when never used", async () => {
@@ -358,12 +393,12 @@ describe("PUT", () => {
     expect((await h.call(put(t, "x"))).status).toBe(200);
   });
 
-  it("refuses a body over maxBytes (413) before spending the URL or calling Drive", async () => {
+  it("refuses a body over maxBytes (413) before spending the URL or storing anything", async () => {
     const h = await harness();
     const t = await putToken({ maxBytes: 4 });
     const res = await h.call(put(t, "too long"));
     expect(res.status).toBe(413);
-    expect(h.calls).toHaveLength(0);
+    expect(stored(h)).toEqual([]);
     expect((await h.call(put(t, "ok"))).status).toBe(200);
   });
 

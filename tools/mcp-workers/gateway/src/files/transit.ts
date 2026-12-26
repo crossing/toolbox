@@ -1,22 +1,11 @@
-// The `_Transit` staging folder: a plain Drive folder at the root of the Drive
-// account, where signed uploads land and where non-Drive files are parked when
-// a sandbox asks to download them. Two rules give it its meaning:
+// The old `_Transit`: a folder at the root of the default Drive account, where
+// files were staged before the R2 staging area (staging.ts). Nothing is put
+// here any more. What is left still behaves as it did: a file filed from it is
+// moved, keeping its id, and the daily sweep trashes anything over 7 days old.
+// Once the folder is empty this file, the sweep and its cron can all go.
 //
-//   - A file sent out of `_Transit` into another Drive folder is *moved*
-//     (parents swapped, same file id), not copied. Ingested means moved.
-//   - Anything left behind is trashed after 7 days by the gateway's cron.
-//     Trashed, never deleted: Drive keeps it recoverable for 30 more days.
-//
-// There is one `_Transit`, at the root of the user's *default* Drive account
-// (refs.ts refuses `drive:folder/_Transit?account=`): that is the folder the
-// sweep cleans. It is found by name once and its id cached in the user's
-// vault. The cache is checked on use (one metadata read), so a folder that
-// was trashed or renamed by hand is simply found or created again.
-//
-// Find-or-create has no lock, so two first uses at once can each create one.
-// ensureTransitFolder re-lists after creating and adopts the oldest, trashing
-// its own if it lost; and the sweep cleans every root-level `_Transit`, so a
-// duplicate that slipped past both still never keeps files beyond 7 days.
+// It is found by name once and its id cached in the user's vault; the cache is
+// checked on use, so a folder trashed by hand is simply forgotten.
 
 import type { GoogleClient } from "../googleapi";
 import { GoogleApiError } from "../googleapi";
@@ -84,8 +73,7 @@ async function findByName(drive: GoogleClient): Promise<string | null> {
 }
 
 /**
- * The `_Transit` folder's id, or null when it does not exist. Never creates
- * it: the expiry cron and the move-vs-copy check only need to know where it is.
+ * The `_Transit` folder's id, or null when it does not exist.
  */
 export async function findTransitFolder(drive: GoogleClient, cache: TransitCache): Promise<string | null> {
   const key = transitCacheKey();
@@ -94,33 +82,6 @@ export async function findTransitFolder(drive: GoogleClient, cache: TransitCache
   const found = await findByName(drive);
   if (found !== cached) await cache.setSetting(key, found ?? "");
   return found;
-}
-
-/**
- * The `_Transit` folder's id, creating the folder at the Drive root on first
- * use. Nothing is cached or handed out until the post-create re-list has
- * settled which folder is the one, so a race's loser is never used.
- */
-export async function ensureTransitFolder(drive: GoogleClient, cache: TransitCache): Promise<string> {
-  const existing = await findTransitFolder(drive, cache);
-  if (existing) return existing;
-  const created = (await drive.sendJson(
-    "POST",
-    `${DRIVE}/files`,
-    { name: TRANSIT_FOLDER, mimeType: FOLDER_MIME, parents: ["root"] },
-    { fields: "id" },
-  )) as DriveFolder;
-  if (!created.id) throw new GoogleApiError(502, "Drive created the _Transit folder but returned no id");
-  const oldest = (await findByName(drive)) ?? created.id;
-  if (oldest !== created.id) {
-    // Another first use got there earlier. Ours is still empty: trash it
-    // (best effort — the sweep cleans every root `_Transit` regardless).
-    await drive
-      .sendJson("PATCH", `${DRIVE}/files/${encodeURIComponent(created.id)}`, { trashed: true }, { fields: "id" })
-      .catch(() => {});
-  }
-  await cache.setSetting(transitCacheKey(), oldest);
-  return oldest;
 }
 
 /** True when a file whose parents are `parents` sits directly in `_Transit`. */

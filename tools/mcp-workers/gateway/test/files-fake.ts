@@ -3,7 +3,9 @@
 // fake; nothing here touches a network.
 
 import type { FileContext } from "../src/files/sources";
+import { StagingArea } from "../src/files/staging";
 import { VaultStore } from "../src/vaultstore";
+import { fakeBucket } from "./r2fake";
 import { makeFakeSql } from "./sqlfake";
 
 export interface GCall {
@@ -64,8 +66,11 @@ export function fakeContext(parts: {
   whatsapp?: unknown;
   freeagent?: unknown;
   vault?: VaultStore;
+  staging?: StagingArea;
+  origin?: FileContext["origin"];
 }): FileContext & { driveAccounts: (string | undefined)[] } {
   const driveAccounts: (string | undefined)[] = [];
+  const staging = parts.staging ?? new StagingArea(fakeBucket().bucket, "owner@example.test");
   return {
     driveAccounts,
     async drive(account?: string) {
@@ -84,6 +89,8 @@ export function fakeContext(parts: {
     async freeagent() {
       return parts.freeagent as never;
     },
+    staging: () => staging,
+    origin: parts.origin ?? (async (service, account) => `google:${account ?? `default-${service}`}`),
     vault: parts.vault ?? fakeVault(),
   };
 }

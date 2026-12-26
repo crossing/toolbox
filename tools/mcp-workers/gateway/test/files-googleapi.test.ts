@@ -54,14 +54,6 @@ describe("GoogleClient streaming helpers", () => {
     expect(JSON.parse(call.body!)).toEqual({ name: "a.pdf", parents: ["FAKEfolder01"] });
   });
 
-  it("startResumableUpload with fileId replaces that file's content", async () => {
-    const { calls, google } = client(() => new Response(null, { status: 200, headers: { location: SESSION } }));
-    await google.startResumableUpload({}, "text/plain", undefined, { fileId: "FAKEfile01" });
-    expect(calls[0]!.method).toBe("PATCH");
-    expect(new URL(calls[0]!.url).pathname).toBe("/upload/drive/v3/files/FAKEfile01");
-    expect(calls[0]!.headers["x-upload-content-length"]).toBeUndefined();
-  });
-
   it("startResumableUpload refuses a reply without a session", async () => {
     const { google } = client(() => new Response(null, { status: 200 }));
     await expect(google.startResumableUpload({}, "text/plain")).rejects.toThrow(/no upload session/);

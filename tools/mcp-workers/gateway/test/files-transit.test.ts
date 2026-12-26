@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  ensureTransitFolder,
   findTransitFolder,
   FOLDER_MIME,
   isInTransit,
@@ -15,14 +14,14 @@ import { fakeGoogle, fakeVault, type GCall } from "./files-fake";
 const TRANSIT = "FAKEtransit01";
 const folderMeta = { id: TRANSIT, name: "_Transit", mimeType: FOLDER_MIME, trashed: false };
 
-describe("_Transit folder resolution", () => {
+describe("the old Drive _Transit folder", () => {
   it("finds the folder by name at the root and caches its id", async () => {
     const vault = fakeVault();
     const { client, calls } = fakeGoogle((c) => {
       if (c.op === "getJson" && c.url.endsWith("/files")) return { files: [{ id: TRANSIT }] };
       throw new Error(`unexpected ${c.op} ${c.url}`);
     });
-    expect(await ensureTransitFolder(client as never, vault)).toBe(TRANSIT);
+    expect(await findTransitFolder(client as never, vault)).toBe(TRANSIT);
     const q = String(calls[0]!.query!.q);
     expect(q).toContain("name = '_Transit'");
     expect(q).toContain(`mimeType = '${FOLDER_MIME}'`);
@@ -38,7 +37,7 @@ describe("_Transit folder resolution", () => {
       if (c.url.endsWith(`/files/${TRANSIT}`)) return folderMeta;
       throw new Error(`unexpected ${c.op} ${c.url}`);
     });
-    expect(await ensureTransitFolder(client as never, vault)).toBe(TRANSIT);
+    expect(await findTransitFolder(client as never, vault)).toBe(TRANSIT);
     expect(calls).toHaveLength(1);
   });
 
@@ -50,7 +49,7 @@ describe("_Transit folder resolution", () => {
       if (c.url.endsWith("/files")) return { files: [{ id: TRANSIT }] };
       throw new Error(`unexpected ${c.op} ${c.url}`);
     });
-    expect(await ensureTransitFolder(client as never, vault)).toBe(TRANSIT);
+    expect(await findTransitFolder(client as never, vault)).toBe(TRANSIT);
     expect(vault.getSetting(transitCacheKey())).toBe(TRANSIT);
   });
 
@@ -64,40 +63,6 @@ describe("_Transit folder resolution", () => {
     });
     expect(await findTransitFolder(client as never, vault)).toBeNull();
     expect(vault.getSetting(transitCacheKey())).toBeNull();
-  });
-
-  it("creates the folder at the root when none exists, and caches it", async () => {
-    const vault = fakeVault();
-    const { client, calls } = fakeGoogle((c) => {
-      if (c.op === "getJson") return { files: [] };
-      if (c.op === "sendJson") return { id: "FAKEnew01" };
-      throw new Error(`unexpected ${c.op}`);
-    });
-    expect(await ensureTransitFolder(client as never, vault)).toBe("FAKEnew01");
-    const create = calls.find((c) => c.op === "sendJson")!;
-    expect(create.method).toBe("POST");
-    expect(create.body).toEqual({ name: "_Transit", mimeType: FOLDER_MIME, parents: ["root"] });
-    expect(vault.getSetting(transitCacheKey())).toBe("FAKEnew01");
-  });
-
-  it("loses a find-or-create race gracefully: adopts the older folder and trashes its own", async () => {
-    const vault = fakeVault();
-    let created = false;
-    const { client, calls } = fakeGoogle((c) => {
-      // Empty before our create; afterwards a concurrent caller's older folder shows up first.
-      if (c.op === "getJson") return { files: created ? [{ id: "FAKEolder01" }, { id: "FAKEnew01" }] : [] };
-      if (c.op === "sendJson" && c.method === "POST") {
-        created = true;
-        return { id: "FAKEnew01" };
-      }
-      if (c.op === "sendJson" && c.method === "PATCH") return { id: "FAKEnew01" };
-      throw new Error(`unexpected ${c.op}`);
-    });
-    expect(await ensureTransitFolder(client as never, vault)).toBe("FAKEolder01");
-    expect(vault.getSetting(transitCacheKey())).toBe("FAKEolder01");
-    const trash = calls.find((c) => c.method === "PATCH")!;
-    expect(trash.url).toMatch(/\/files\/FAKEnew01$/);
-    expect(trash.body).toEqual({ trashed: true });
   });
 
   it("listTransitFolders returns every root-level _Transit, oldest first", async () => {

@@ -19,6 +19,7 @@
 //          again for a fresh presigned content_src (they live ~30 s) and
 //          streams it inside FreeAgentClient.openAttachment, so the URL never
 //          leaves the client. The stream is cut at the sink's cap.
+//   transit  streamed from the staging bucket.
 
 import type { FreeAgentClient } from "../freeagentapi";
 import { attachExportFor, DRIVE, exportedFilename } from "../drive";
@@ -27,6 +28,7 @@ import { GoogleApiError, type GoogleClient } from "../googleapi";
 import { base64UrlToBytes } from "../mime";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 import { formatRef } from "./refs";
+import type { StagingArea } from "./staging";
 import type { TransitCache } from "./transit";
 import { enforceCap, FileError, FILE_CAPS, readAll, type FileCap, type FileMeta, type OpenedFile, type Source, type SourceRef } from "./types";
 
@@ -36,7 +38,11 @@ export interface FileContext {
   gmail(account?: string): Promise<GoogleClient>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
   freeagent(): Promise<FreeAgentClient>;
-  /** Where the `_Transit` folder id is cached (the user's vault). */
+  /** The user's staging area. */
+  staging(): StagingArea;
+  /** The linked account a service resolves to, as staging.ts accountOrigin writes it. */
+  origin(service: "drive" | "gmail" | "freeagent", account?: string): Promise<string>;
+  /** Where the old `_Transit` folder's id is cached (the user's vault). */
   vault: TransitCache;
 }
 
@@ -52,6 +58,12 @@ export function partialFileContext(parts: Partial<FileContext>): FileContext {
     gmail: parts.gmail ?? missing("Gmail"),
     whatsapp: parts.whatsapp ?? missing("WhatsApp"),
     freeagent: parts.freeagent ?? missing("FreeAgent"),
+    staging:
+      parts.staging ??
+      (() => {
+        throw new FileError(501, "_Transit is not available to this tool; use file_transfer");
+      }),
+    origin: parts.origin ?? missing("_Transit"),
     vault: parts.vault ?? {
       getSetting: missing("the _Transit folder"),
       setSetting: missing("the _Transit folder"),
@@ -165,6 +177,10 @@ class DriveSource implements Source {
     this.driveAccount = ref.account;
   }
 
+  origin(): Promise<string> {
+    return this.ctx.origin("drive", this.ref.account);
+  }
+
   private drive(): Promise<GoogleClient> {
     return (this.client ??= this.ctx.drive(this.ref.account));
   }
@@ -223,6 +239,10 @@ class GmailSource implements Source {
     private ctx: FileContext,
   ) {
     this.attachmentId = ref.attachmentId;
+  }
+
+  origin(): Promise<string> {
+    return this.ctx.origin("gmail", this.ref.account);
   }
 
   private gmail(): Promise<GoogleClient> {
@@ -437,6 +457,10 @@ class FreeAgentAttachmentSource implements Source {
     private opts: SourceOptions = {},
   ) {}
 
+  origin(): Promise<string> {
+    return this.ctx.origin("freeagent");
+  }
+
   stat(): Promise<FileMeta> {
     return (this.meta ??= this.ctx.freeagent().then(async (client) => toMeta(await client.getAttachment(this.ref.id), this.ref.id)));
   }
@@ -468,6 +492,34 @@ function toMeta(
   };
 }
 
+// ---- transit --------------------------------------------------------------
+
+/** The file-facing part of a staged file: what a caller is shown. */
+function stagedMeta({ name, mimeType, size, md5 }: FileMeta): FileMeta {
+  return { name, mimeType, size, ...(md5 && { md5 }) };
+}
+
+class TransitSource implements Source {
+  constructor(
+    readonly ref: Extract<SourceRef, { kind: "transit" }>,
+    private ctx: FileContext,
+  ) {}
+
+  async stat(): Promise<FileMeta> {
+    return stagedMeta(await this.ctx.staging().stat(this.ref.id));
+  }
+
+  async open(): Promise<OpenedFile> {
+    const { file, body } = await this.ctx.staging().open(this.ref.id);
+    return { meta: stagedMeta(file), body };
+  }
+
+  /** A copy of a staged file still belongs to the account the first one came from. */
+  async origin(): Promise<string | undefined> {
+    return (await this.ctx.staging().stat(this.ref.id)).origin;
+  }
+}
+
 export function makeSource(ref: SourceRef, ctx: FileContext, opts: SourceOptions = {}): Source {
   switch (ref.kind) {
     case "drive":
@@ -478,5 +530,7 @@ export function makeSource(ref: SourceRef, ctx: FileContext, opts: SourceOptions
       return new WhatsAppSource(ref, ctx);
     case "freeagent-attachment":
       return new FreeAgentAttachmentSource(ref, ctx, opts);
+    case "transit":
+      return new TransitSource(ref, ctx);
   }
 }
