@@ -15,6 +15,8 @@ import { handleSmsManage } from "./manage-sms";
 import { handleWhatsappManage } from "./manage-whatsapp";
 import { encryptJson, decryptJson, importVaultKey, randomToken, signToken, verifyToken } from "./crypto";
 import { vaultFor, type Env } from "./env";
+import { stagingFor } from "./files/http";
+import { accountOrigin } from "./files/staging";
 import {
   buildIdentityRedirect,
   buildLinkRedirect,
@@ -724,6 +726,16 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
         }
       }
       await vault.deleteAccount(service, label);
+      // After the row, so nothing new can be staged from the account meanwhile.
+      try {
+        await stagingFor(env, email).deleteFrom(accountOrigin(service, label));
+      } catch {
+        return messagePage(
+          "The account is unlinked, but files staged from it could not be deleted. They expire within 7 days. " +
+            "<a href=\"/manage\">Back</a>.",
+          502,
+        );
+      }
     } else {
       return new Response("unknown action", { status: 400 });
     }

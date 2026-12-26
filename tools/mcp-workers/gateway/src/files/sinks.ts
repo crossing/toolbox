@@ -1,12 +1,13 @@
-// Sinks: where a transfer's bytes go. Only Drive takes a stream; the rest
+// Sinks: where a transfer's bytes go. Drive and staging take a stream; the rest
 // take the whole file in one request body (a MIME message, a bridge RPC, a
 // base64 JSON field), so each declares the FILE_CAPS entry the transfer checks
 // against stat() before any bytes are read.
 //
 //   drive:folder/<id>      resumable upload, streamed — or, when the source is
 //                          already a Drive file in the same account, no bytes
-//                          at all: out of `_Transit` it is moved (same file
-//                          id), anything else is copied server-side.
+//                          at all: out of the old Drive `_Transit` folder it
+//                          is moved (same file id), anything else is copied.
+//   drive:folder/_Transit  the staging bucket, not Drive (staging.ts).
 //   gmail:draft/<id>       spliced into the stored draft, as gmail_attach_drive_file does.
 //   wa:send/<recipient>    bridge.sendFile. Sending cannot be undone; the
 //                          calling tool asks for confirm before it gets here.
@@ -21,7 +22,8 @@ import { FREEAGENT_BASE_URL, FreeAgentApiError, sanitizeFreeagent } from "../fre
 import { bytesToBase64 } from "../mime";
 import { formatRef } from "./refs";
 import { bridgeFailure, bytesStream, type FileContext } from "./sources";
-import { ensureTransitFolder, findTransitFolder } from "./transit";
+import { newStagedId } from "./staging";
+import { findTransitFolder } from "./transit";
 import {
   FileError,
   readAll,
@@ -33,6 +35,7 @@ import {
   type SinkBody,
   type SinkRef,
   type SinkResult,
+  type Source,
 } from "./types";
 
 /** Per-transfer extras some sinks use; ignored by the rest. */
@@ -73,22 +76,12 @@ class DriveFolderSink implements Sink {
     private ctx: FileContext,
   ) {}
 
-  private async parentId(): Promise<string> {
-    if (this.ref.parentId !== TRANSIT_FOLDER) return this.ref.parentId;
-    // refs.ts refuses this too; the relay tools build sinks without parsing.
-    if (this.ref.account !== undefined) {
-      throw new FileError(400, "_Transit lives in the default Drive account; drop the account, or name a folder id in that account");
-    }
-    return ensureTransitFolder(await this.ctx.drive(), this.ctx.vault);
-  }
-
   async put(meta: FileMeta, body: SinkBody): Promise<SinkResult> {
     const drive = await this.ctx.drive(this.ref.account);
-    const parent = await this.parentId();
     const stream = body instanceof Uint8Array ? bytesStream(body) : body;
     const size = body instanceof Uint8Array ? body.byteLength : meta.size;
     const session = await drive.startResumableUpload(
-      { name: meta.name, mimeType: meta.mimeType, parents: [parent] },
+      { name: meta.name, mimeType: meta.mimeType, parents: [this.ref.parentId] },
       meta.mimeType,
       size,
       { query: { fields: DRIVE_RESULT_FIELDS } },
@@ -99,7 +92,7 @@ class DriveFolderSink implements Sink {
 
   /**
    * Server-side, no bytes through the Worker. The caller has established the
-   * source is in this sink's account. Out of `_Transit` the file is moved —
+   * source is in this sink's account. Out of the old `_Transit` folder the file is moved —
    * same id, so a ref handed out earlier still resolves; otherwise copied.
    * A move also untrashes: a file the sweep already trashed keeps its parents,
    * so it still reads as in `_Transit`, and reparenting alone would leave it
@@ -107,7 +100,7 @@ class DriveFolderSink implements Sink {
    */
   async fromDrive(fileId: string, _account: string | undefined, meta: FileMeta, inTransit: boolean): Promise<SinkResult> {
     const drive = await this.ctx.drive(this.ref.account);
-    const parent = await this.parentId();
+    const parent = this.ref.parentId;
     const id = encodeURIComponent(fileId);
     if (inTransit) {
       const transit = await findTransitFolder(drive, this.ctx.vault);
@@ -132,6 +125,38 @@ class DriveFolderSink implements Sink {
       { fields: DRIVE_RESULT_FIELDS, supportsAllDrives: true },
     )) as DriveFileJson;
     return driveResult(file, this.ref.account, meta);
+  }
+}
+
+// ---- transit --------------------------------------------------------------
+
+class TransitSink implements Sink {
+  readonly cap: FileCap = "transit";
+
+  constructor(
+    readonly ref: Extract<SinkRef, { kind: "drive-folder" }>,
+    private ctx: FileContext,
+  ) {}
+
+  async precheck(): Promise<void> {
+    // refs.ts refuses this too; the relay tools build sinks without parsing.
+    if (this.ref.account !== undefined) {
+      throw new FileError(400, "_Transit is the gateway's own staging area; drop the account, or name a folder id in that account");
+    }
+  }
+
+  async put(meta: FileMeta, body: SinkBody, source?: Source): Promise<SinkResult> {
+    // Asked first: a copy whose account cannot be named must not be kept,
+    // because unlinking that account could never find it.
+    const origin = await source?.origin?.();
+    const size = body instanceof Uint8Array ? body.byteLength : meta.size;
+    const file = await this.ctx.staging().put(newStagedId(), { ...meta, size }, body, origin);
+    return {
+      ref: formatRef({ kind: "transit", id: file.id }),
+      name: file.name,
+      size: file.size,
+      result: { mimeType: file.mimeType, ...(file.md5 && { md5: file.md5 }), expires_at: new Date(file.expiresAt).toISOString() },
+    };
   }
 }
 
@@ -279,6 +304,7 @@ class FreeAgentSink implements Sink {
 export function makeSink(ref: SinkRef, ctx: FileContext, opts: SinkOptions = {}): Sink {
   switch (ref.kind) {
     case "drive-folder":
+      if (ref.parentId === TRANSIT_FOLDER) return new TransitSink(ref, ctx);
       return new DriveFolderSink(ref, ctx);
     case "gmail-draft":
       return new GmailDraftSink(ref, ctx);

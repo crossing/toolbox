@@ -17,6 +17,7 @@ import { registerCalendarReadTools, registerCalendarWriteTools } from "./calenda
 import { registerDriveReadTools, registerDriveWriteTools } from "./drive";
 import type { FileUrlMethod } from "./files/signed";
 import { registerFileReadTools, registerFileWriteTools } from "./files/tools";
+import type { StagingArea } from "./files/staging";
 import type { TransitCache } from "./files/transit";
 import { registerFreeagentReadTools, registerFreeagentWriteTools } from "./freeagent";
 import type { FreeAgentClient } from "./freeagentapi";
@@ -56,17 +57,23 @@ export interface GatewayToolContext {
   // Dispatch lives in the Worker: the SMS Durable Object holds no credentials.
   sendSms(sendId: string, peer: string, body: string): Promise<{ ok: boolean; detail: string }>;
   listAccounts(): Promise<AccountInfo[]>;
-  /** Where the `_Transit` folder id is cached: the user's vault. */
+  /** This user's staging area (files/staging.ts). */
+  staging(): StagingArea;
+  /** The linked account a file service resolves to, as staged files record it. */
+  accountOrigin(service: "drive" | "gmail" | "freeagent", account?: string): Promise<string>;
+  /** Where the old Drive `_Transit` folder's id is cached: the user's vault. */
   transitCache: TransitCache;
   /**
    * Issue an opaque /files/<token> URL as this user (files/signed.ts); 15
    * minutes. `account` null means the user's Drive account; either way the
-   * grant stores the resolved label, so the URL keeps to that account.
+   * grant stores the resolved label, so the URL keeps to that account. A
+   * staged target involves no account.
    */
   signFileUrl(req: {
     account: string | null;
     method: FileUrlMethod;
     target: string;
+    upload?: { name: string; mimeType: string };
     maxBytes: number;
   }): Promise<{ url: string; expiresAt: number }>;
   // Best-effort write audit into the vault; failures never fail a tool call.
@@ -200,7 +207,8 @@ const driveService: ServiceDef = {
       gmail: (account) => ctx.googleClient("gmail", account),
       drive: (account) => ctx.googleClient("drive", account),
       whatsapp: () => ctx.whatsappBridge(),
-      vault: ctx.transitCache,
+      staging: () => ctx.staging(),
+      origin: (service, account) => ctx.accountOrigin(service, account),
     });
   },
 };
@@ -282,12 +290,12 @@ const smsService: ServiceDef = {
 // Moves files between the other services by ref. It owns no account and no
 // upstream of its own: every resolver it calls asserts the underlying
 // service's toggle, so with Gmail off a gmail: ref fails closed here too. On
-// by default like Drive, whose `_Transit` folder is its staging store.
+// by default, with its own staging area (files/staging.ts).
 const filesService: ServiceDef = {
   id: "files",
   title: "Files",
   description:
-    "Move files between Drive, Gmail, WhatsApp and FreeAgent by ref, server-side (file_transfer), and hand sandboxes signed 15-minute curl URLs to upload into or download from Drive. Uploads stage in a Drive _Transit folder that is swept to the trash after 7 days.",
+    "Move files between Drive, Gmail, WhatsApp and FreeAgent by ref, server-side (file_transfer), and hand sandboxes signed 15-minute curl URLs to upload or download. Uploads wait in _Transit, the gateway's own staging area, and are deleted for good after 7 days unless filed.",
   defaultEnabled: true,
   registerRead(server, ctx) {
     registerFileReadTools(server, ctx);

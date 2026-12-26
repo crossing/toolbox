@@ -13,6 +13,7 @@ export interface Env {
   // The SMS store, by contrast, lives in this script: it holds no session and
   // no socket, so a deploy evicting it costs nothing.
   SMS_INBOX: DurableObjectNamespace;
+  TRANSIT_BUCKET: R2Bucket; // the staging area (files/staging.ts)
   // Secrets (op-cf-secrets):
   GWS_CLIENT_ID: string; // the Google web client named "gws-mcp", after a retired worker
   GWS_CLIENT_SECRET: string;

@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS service_accounts (
   label TEXT NOT NULL
 );
 -- Small per-user values the gateway resolves once and reuses, such as the
--- Drive id of the _Transit staging folder (files/transit.ts).
+-- Drive id of the old _Transit folder (files/transit.ts).
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

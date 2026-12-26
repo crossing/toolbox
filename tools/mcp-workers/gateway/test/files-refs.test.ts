@@ -23,6 +23,7 @@ describe("parseSourceRef", () => {
     });
     expect(parseSourceRef("wa:120363000000000000@g.us/FAKEMSG0002").kind).toBe("wa");
     expect(parseSourceRef("freeagent:attachment/901")).toEqual({ kind: "freeagent-attachment", id: "901" });
+    expect(parseSourceRef(`transit:${"0a".repeat(16)}`)).toEqual({ kind: "transit", id: "0a".repeat(16) });
   });
 
   it("keeps a + in an account label rather than reading it as a space", () => {
@@ -56,6 +57,9 @@ describe("parseSourceRef", () => {
     ["freeagent:attachment", /freeagent:attachment\/<id>/],
     ["freeagent:invoice/1", /FreeAgent sources are freeagent:attachment/],
     ["freeagent:attachment/1?account=x", /take no \?account=/],
+    ["transit:../someone-else", /malformed/],
+    ["transit:", /malformed/],
+    [`transit:${"0a".repeat(16)}?account=x`, /take no \?account=/],
   ])("rejects %j", (ref, message) => {
     expect(() => parseSourceRef(ref)).toThrow(message);
     expect(() => parseSourceRef(ref)).toThrow(FileError);
@@ -66,8 +70,8 @@ describe("parseSinkRef", () => {
   it("parses each sink kind", () => {
     expect(parseSinkRef("drive:folder/FAKEfolder01")).toEqual({ kind: "drive-folder", parentId: "FAKEfolder01" });
     expect(parseSinkRef("drive:folder/_Transit")).toEqual({ kind: "drive-folder", parentId: "_Transit" });
-    // _Transit is the default account's alone: a labelled one would never be swept.
-    expect(() => parseSinkRef("drive:folder/_Transit?account=home@example.com")).toThrow(/default Drive account/);
+    // Staging belongs to the user, not to a Drive account.
+    expect(() => parseSinkRef("drive:folder/_Transit?account=home@example.com")).toThrow(/own staging area/);
     expect(parseSinkRef("drive:folder/root?account=home@example.com")).toEqual({
       kind: "drive-folder",
       parentId: "root",
@@ -112,6 +116,7 @@ describe("formatRef", () => {
     "gmail:fakemsg0001/FAKE_att-01?account=me@example.org",
     "wa:447700900000@s.whatsapp.net/FAKEMSG0001",
     "freeagent:attachment/901",
+    `transit:${"0a".repeat(16)}`,
   ])("round-trips source %s", (ref) => {
     expect(formatRef(parseSourceRef(ref))).toBe(ref);
   });

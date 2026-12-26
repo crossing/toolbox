@@ -86,6 +86,28 @@ curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   https://api.cloudflare.com/client/v4/accounts/<account>/workers/durable_objects/namespaces
 ```
 
+### R2 buckets (1)
+
+`gateway-transit` is the `files` service's staging area (`_Transit`): uploads
+through signed URLs, and copies of Gmail, WhatsApp and FreeAgent files a
+sandbox asked to download. It is private; only the gateway's binding reads it.
+Keys are `staged/<owner>/<id>`.
+
+It must exist before the gateway is deployed. From `tools/mcp-workers`:
+
+```
+npx wrangler r2 bucket create gateway-transit
+npx wrangler r2 bucket lifecycle add gateway-transit transit-expiry --expire-days 7
+npx wrangler r2 bucket lifecycle list gateway-transit
+```
+
+The gateway refuses a file from the moment it is 7 days old; the lifecycle
+rule only reclaims the space. Deletion is final, there is no trash. Unlinking an
+account on `/manage` also deletes the files staged from it.
+
+Deleting the Worker does not delete the bucket. Empty it, then
+`npx wrangler r2 bucket delete gateway-transit`.
+
 ### Custom domains (1, hand-attached)
 
 `mcp.xing.works` on the
@@ -136,14 +158,15 @@ client, because it cannot tell whether an agent controls that client. An
 gateway, since Google sees them as one; remove it in
 [Workspace Studio](https://studio.workspace.google.com/settings).
 
-### Signed file URLs and the `_Transit` sweep
+### Signed file URLs and the old `_Transit` folder
 
 `https://mcp.xing.works/files/<token>` lets a sandbox with nothing but curl
-move one file into or out of Drive (`curl -T file "$url"`, `curl -o file
+upload one file into staging, or download one staged or Drive file (`curl -T file "$url"`, `curl -o file
 "$url"`). The token is an opaque bearer credential, `<id>.<hmac>`: a random
 128-bit id and an HMAC-SHA256 of it under `FILES_URL_KEY`. It carries no
 user, account, file id, size or expiry. Those live server-side as a *grant*
-(user, Drive account, method, Drive file id, byte limit, expiry) keyed by
+(user, method, staged or Drive file id, byte limit, expiry, plus the Drive
+account for a Drive file and the name and type for an upload) keyed by
 the id, in a `file_url_grants` SQLite table inside `UserVault` instances
 named `files-url-grants/0` … `files-url-grants/7` (shard = first character
 of the id). These reuse the `USER_VAULT` binding — no extra binding or
@@ -155,18 +178,18 @@ deleted on the next write to the shard or the next read that finds them,
 and an expired grant is never honoured. The MAC is checked before any
 lookup, so a forged token costs no DO call. Tokens from before 2026-10-03
 (base64 JSON payloads, which exposed the user's email) are refused as
-malformed. The grant's Drive account is the label resolved when the URL is
+malformed. A Drive file's grant names an account, which is the label resolved when the URL is
 issued, never "the default", so changing the default Drive account on
 /manage cannot redirect an outstanding URL. Round 1 kept PUT claims in a
 `file_url_claims` table inside each user's own vault; `VaultStore` now drops
 that table on start. The route is served before the OAuth provider and takes
 no other auth.
-Uploads stream into a Drive resumable session opened at request time; the
-session URI never leaves the Worker.
+Uploads stream into the R2 bucket. One that breaks off, or is not the length it
+declared, stores nothing.
 
 Revocation: the route re-checks, on every request, that the user is still
-in `ALLOWED_EMAILS` and that the Files service is still on (Drive's toggle
-too). After a leak, switch Files off on `/manage`; every issued URL stops
+in `ALLOWED_EMAILS` and that the Files service is still on (and Drive's
+toggle, for a Drive file). After a leak, switch Files off on `/manage`; every issued URL stops
 at once rather than at its expiry.
 
 **Known exposure: tokens in Workers Logs.** The token is the URL path, and
@@ -184,13 +207,11 @@ token out of the path.
 `GET` or `HEAD /files/healthcheck` answers 204 with no token — the probe
 for whether a sandbox's egress allowlist lets it reach the gateway.
 
-A daily cron trigger (`gateway/wrangler.jsonc`, 03:17 UTC) trashes files in
-each user's Drive `_Transit` folder older than 7 days — trashed, so Drive
-keeps them 30 days more. The trigger is part of the Worker and goes with it.
-The `_Transit` folder itself lives in the default Drive account of each
-allowlisted user, at the Drive root; `drive:folder/_Transit?account=` is
-refused. If a race ever made two root-level `_Transit` folders, the sweep
-cleans every one of them.
+Before the R2 bucket, `_Transit` was a folder at the root of each user's
+default Drive account. Nothing is added to it any more. A daily cron trigger
+(`gateway/wrangler.jsonc`, 03:17 UTC) still trashes files there once they are 7
+days old. When the folder is empty, trash it by hand and remove the cron,
+`sweepTransit` and `files/transit.ts`.
 
 ## Google
 
@@ -386,9 +407,9 @@ Reverse of creation, so nothing is orphaned:
    CLI`). Deleting either sibling breaks the local CLIs. The Google project
    itself can stay: its consent screen and lifetime user cap are shared with
    the CLI client.
-7. **Drive `_Transit`** — in each allowlisted user's default Drive account,
-   empty and trash the `_Transit` folder at the Drive root once nothing
-   more is staged there; the cron that expired its files died in step 3.
+7. **Staging** — empty and delete the `gateway-transit` bucket; it survives
+   step 3. If a `_Transit` folder is still at the root of a user's default
+   Drive, trash that too.
    Remove `mcp.xing.works` from the claude.ai code-execution egress
    allowlist and from the cloud Code environment's network allowlist.
 8. **Cloudflare API tokens** — delete `wrangler-mcp-workers` (and its dead
