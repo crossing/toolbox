@@ -159,7 +159,7 @@ client, because it cannot tell whether an agent controls that client. An
 gateway, since Google sees them as one; remove it in
 [Workspace Studio](https://studio.workspace.google.com/settings).
 
-### Signed file URLs and the old `_Transit` folder
+### Signed file URLs
 
 `https://mcp.xing.works/files/<token>` lets a sandbox with nothing but curl
 upload one file into staging, or download one staged or Drive file (`curl -T file "$url"`, `curl -o file
@@ -209,10 +209,8 @@ token out of the path.
 for whether a sandbox's egress allowlist lets it reach the gateway.
 
 Before the R2 bucket, `_Transit` was a folder at the root of each user's
-default Drive account. Nothing is added to it any more. A daily cron trigger
-(`gateway/wrangler.jsonc`, 03:17 UTC) still trashes files there once they are 7
-days old. When the folder is empty, trash it by hand and remove the cron,
-`sweepTransit` and `files/transit.ts`.
+default Drive account. Nothing reads, fills or empties it any more: file or
+trash what is left in it by hand.
 
 ## Google
 
@@ -239,16 +237,16 @@ it. The project has no API keys and no service accounts.
 The client is named after a Worker retired on 2026-12-25. Its only redirect
 URI is `https://mcp.xing.works/callback`. Its id/secret are the `mcp_client_id`
 / `mcp_client_secret` fields in 1Password. Deleting this client breaks the
-gateway's identity sign-in *and* its Gmail and Drive account linking.
+gateway's identity sign-in, which is all it is used for now.
 
 ### The MCP client — its own project
 
 From 2027-02-01 Google's terms require agents to reach a consumer account
 through Google's MCP servers. The gateway does that for its clients: the
-`calendar_*` tools, and the Gmail and Drive ones for accounts switched over
-(below), call Google's servers with grants from a second OAuth client, stored in
-the vault under the `google-mcp` namespace. The existing client keeps sign-in,
-and Gmail and Drive for the other accounts.
+`gmail_*`, `drive_*` and `calendar_*` tools call Google's servers with grants
+from a second OAuth client, stored in the vault under the `google-mcp`
+namespace. There is no other way to Google's data; the existing client only
+signs people in.
 
 It sits in a separate Google Cloud project so that revoking one client's grant
 cannot take the other's with it. Setting it up:
@@ -264,25 +262,22 @@ cannot take the other's with it. Setting it up:
    redirect URI `https://mcp.xing.works/callback`.
 5. Put its id and secret in 1Password, add both names to
    `secrets.manifest.json`, and push them with `op-cf-secrets.sh gateway`.
-6. On `/manage`: **Link for Google's MCP servers**, then enable the Google
-   Calendar service. It is off by default.
+6. On `/manage`: **Link a Google account**, then enable the Google Calendar
+   service. It is off by default.
 
-Without the two secrets the link button is not shown and nothing else changes.
+Without the two secrets no Google account can be linked, and the Gmail, Drive and
+Calendar tools do not work.
 Google makes the account's owner approve some actions: deletes always, and
 usually anything that reaches other people. Those wait on `/manage/approvals`.
 
-### Gmail and Drive: REST or Google's MCP server
+Accounts linked before this change were linked through the sign-in client. They
+are marked "no longer used" on `/manage`: link each account again, then unlink
+the old entry, which also revokes its grant. Gmail and Drive stay on the
+account they used, if that one is linked again; otherwise they use the default.
 
-Both stay on REST until an account is switched, one service at a time. Under
-**Services** on `/manage`, each of the two has a button for every account linked
-through both clients: **Use Google's MCP server**, and **Go back to REST** to undo it.
-An account linked before that service's scopes were added has to be linked again
-first.
-A switched account whose MCP link is removed gives an error; it does not
-quietly return to REST. An account linked only through the MCP client needs no
-switch.
+### What Google's MCP servers cannot do
 
-The tools keep their names, arguments and results. Drive over the MCP server:
+Drive:
 
 - a file can be at most 10 MB in either direction (`googleMcp` in
   `gateway/src/files/types.ts`). That is the gateway's own bound, not a
@@ -292,14 +287,13 @@ The tools keep their names, arguments and results. Drive over the MCP server:
 - `drive_search` sorts by `modifiedTime` or `viewedByMeTime` only;
 - Drive reports no checksum, so a staged file is deleted only after it has been
   read back and compared;
-- trashing always waits for approval, so the old `_Transit` folder is no longer
-  swept. Empty it by hand.
+- trashing always waits for approval.
 
-Gmail over the MCP server:
+Gmail:
 
 - attachments on received mail are fetched by mail, see below;
-- drafts, labels and filters cannot be deleted, and Trash and Spam cannot be set
-  as labels. The tools say so and change nothing;
+- drafts, labels and filters cannot be deleted, so there are no tools for it.
+  Trash and Spam cannot be set as labels: the tool says so and changes nothing;
 - an update drops every attachment a draft has unless they are all sent again,
   and the server does not list them. So a draft that has any is left alone
   unless `gmail_update_draft` is called with `remove_attachments: ["*"]` and the
@@ -317,8 +311,8 @@ Google's MCP server lists attachments but has no tool to download them. It can
 forward a message with them, so the gateway has the message forwarded to
 `ATTACHMENT_ADDRESS`, an address of its own, and stages the files that arrive
 (`gateway/src/mailfetch.ts` asks, `gateway/src/attachmentmail.ts` receives).
-`gmail_get_attachment`, `file_transfer` and the save and attach tools use this
-for accounts reached over MCP; nobody else needs it.
+`gmail_get_attachment`, `file_transfer` and the save and attach tools use this.
+Without `ATTACHMENT_ADDRESS` they cannot fetch a Gmail attachment.
 
 Set it up once:
 

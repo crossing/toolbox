@@ -15,15 +15,15 @@ export interface Env {
   SMS_INBOX: DurableObjectNamespace;
   TRANSIT_BUCKET: R2Bucket; // the staging area (files/staging.ts)
   // Secrets (op-cf-secrets):
-  GWS_CLIENT_ID: string; // the Google web client named "gws-mcp", after a retired worker
+  GWS_CLIENT_ID: string; // the Google web client named "gws-mcp", after a retired worker; sign-in only
   GWS_CLIENT_SECRET: string;
   // The Google client registered as driving an AI agent, for Google's MCP
-  // servers. Optional: without it /manage does not offer the link, and the
-  // services that need it report no linked account.
+  // servers. Optional: without it Google accounts cannot be linked, and Gmail,
+  // Drive and Calendar report none.
   GOOGLE_MCP_CLIENT_ID?: string;
   GOOGLE_MCP_CLIENT_SECRET?: string;
-  // Where Gmail attachments are mailed for accounts reached through Google's MCP
-  // server (mailfetch.ts); Email Routing sends its mail to this Worker. Kept
+  // Where Gmail attachments are mailed, as Google's MCP server cannot download
+  // them (mailfetch.ts); Email Routing sends its mail to this Worker. Kept
   // out of the repo, like the addresses besides the account's own that such
   // mail may come from (comma-separated). Without the first, those
   // attachments cannot be fetched and the tools say so.

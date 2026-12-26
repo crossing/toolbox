@@ -1,14 +1,13 @@
-// Sinks: where a transfer's bytes go. Drive and staging take a stream; the rest
-// take the whole file in one request body (a MIME message, a bridge RPC, a
-// base64 JSON field), so each declares the FILE_CAPS entry the transfer checks
-// against stat() before any bytes are read.
+// Sinks: where a transfer's bytes go. Staging takes a stream; the rest take the
+// whole file in one request body (an MCP message, a bridge RPC, a base64 JSON
+// field), so each declares the FILE_CAPS entry the transfer checks against
+// stat() before any bytes are read.
 //
-//   drive:folder/<id>      resumable upload, streamed — or, when the source is
-//                          already a Drive file in the same account, no bytes
-//                          at all: out of the old Drive `_Transit` folder it
-//                          is moved (same file id), anything else is copied.
+//   drive:folder/<id>      uploaded in one message — or, when the source is
+//                          already a Drive file in the same account, copied by
+//                          Drive with no bytes moved.
 //   drive:folder/_Transit  the staging bucket, not Drive (staging.ts).
-//   gmail:draft/<id>       spliced into the stored draft, as gmail_attach_drive_file does.
+//   gmail:draft/<id>       becomes the attachment of a draft that has none.
 //   wa:send/<recipient>    bridge.sendFile. Sending cannot be undone; the
 //                          calling tool asks for confirm before it gets here.
 //   freeagent:<target>/<id> PUT of { attachment: { data, file_name, content_type } },
@@ -16,19 +15,14 @@
 //                          The record that comes back is sanitized: no presigned
 //                          attachment URLs reach the caller.
 
-import { DRIVE, FILE_FIELDS } from "../drive";
-import { DriveMcp, uploadBytes, type DriveClient } from "../drivemcp";
-import { GmailMcp, type GmailClient } from "../gmailmcp";
-import { draftAttachRoom, loadDraftForAttach, saveDraftWithAttachment, type DraftForAttach } from "../gmail";
+import { uploadBytes, type DriveFileJson, type DriveMcp } from "../drivemcp";
+import type { GmailMcp } from "../gmailmcp";
 import { FREEAGENT_BASE_URL, FreeAgentApiError, sanitizeFreeagent } from "../freeagentapi";
-import type { GoogleClient } from "../googleapi";
 import { bytesToBase64 } from "../mime";
 import { formatRef } from "./refs";
-import { bridgeFailure, bytesStream, type FileContext } from "./sources";
+import { bridgeFailure, type FileContext } from "./sources";
 import { newStagedId } from "./staging";
-import { findTransitFolder } from "./transit";
 import {
-  enforceCap,
   FileError,
   readAll,
   TRANSIT_FOLDER,
@@ -52,21 +46,10 @@ export interface SinkOptions {
   description?: string;
 }
 
-/** Drive file JSON fields a Drive sink returns; md5 so a caller can verify the bytes. */
-export const DRIVE_RESULT_FIELDS = `${FILE_FIELDS},md5Checksum`;
-
-interface DriveResultJson {
-  id?: string;
-  name?: string;
-  size?: string;
-  md5Checksum?: string;
-}
-
-function driveResult(file: DriveResultJson, account: string | undefined, fallback: FileMeta): SinkResult {
-  if (!file.id) throw new FileError(502, "Drive accepted the file but returned no id");
+function driveResult(file: DriveFileJson, account: string | undefined, fallback: FileMeta): SinkResult {
   return {
     ref: formatRef({ kind: "drive", fileId: file.id, ...(account !== undefined && { account }) }),
-    name: file.name ?? fallback.name,
+    name: file.name,
     size: file.size !== undefined ? Number(file.size) : fallback.size,
     result: file,
   };
@@ -75,81 +58,34 @@ function driveResult(file: DriveResultJson, account: string | undefined, fallbac
 // ---- drive ----------------------------------------------------------------
 
 class DriveFolderSink implements Sink {
+  readonly cap: FileCap = "googleMcp";
+
   constructor(
     readonly ref: Extract<SinkRef, { kind: "drive-folder" }>,
     private ctx: FileContext,
   ) {}
 
-  private client?: Promise<DriveClient>;
+  private client?: Promise<DriveMcp>;
 
-  private drive(): Promise<DriveClient> {
+  private drive(): Promise<DriveMcp> {
     return (this.client ??= this.ctx.drive(this.ref.account));
-  }
-
-  /** Over REST a file of any size streams through; over MCP it has to fit in one message. */
-  async precheck(meta: FileMeta): Promise<void> {
-    if ((await this.drive()) instanceof DriveMcp) enforceCap(meta.size, "googleMcp", `"${meta.name}"`);
   }
 
   async put(meta: FileMeta, body: SinkBody, source?: Source): Promise<SinkResult> {
     const drive = await this.drive();
-    if (drive instanceof DriveMcp) {
-      const bytes = await readAll(body, "googleMcp", `"${meta.name}"`);
-      const file = await drive.create(uploadBytes({ name: meta.name, mimeType: meta.mimeType, parentId: this.ref.parentId }, bytes));
-      const result = driveResult(file, this.ref.account, { ...meta, size: bytes.byteLength });
-      // Only a staged file is deleted on the strength of this, so only one pays for it.
-      if (source?.ref.kind !== "transit") return result;
-      const verified = await drive.holds(file, bytes).catch(() => undefined);
-      return verified === undefined ? result : { ...result, verified };
-    }
-    const stream = body instanceof Uint8Array ? bytesStream(body) : body;
-    const size = body instanceof Uint8Array ? body.byteLength : meta.size;
-    const session = await drive.startResumableUpload(
-      { name: meta.name, mimeType: meta.mimeType, parents: [this.ref.parentId] },
-      meta.mimeType,
-      size,
-      { query: { fields: DRIVE_RESULT_FIELDS } },
-    );
-    const file = (await drive.uploadToSession(session, stream, size)) as DriveResultJson;
-    return driveResult(file, this.ref.account, meta);
+    const bytes = await readAll(body, this.cap, `"${meta.name}"`);
+    const file = await drive.create(uploadBytes({ name: meta.name, mimeType: meta.mimeType, parentId: this.ref.parentId }, bytes));
+    const result = driveResult(file, this.ref.account, { ...meta, size: bytes.byteLength });
+    // Only a staged file is deleted on the strength of this, so only one pays for it.
+    if (source?.ref.kind !== "transit") return result;
+    const verified = await drive.holds(file, bytes).catch(() => undefined);
+    return verified === undefined ? result : { ...result, verified };
   }
 
-  /**
-   * Server-side, no bytes through the Worker. The caller has established the
-   * source is in this sink's account. Out of the old `_Transit` folder the file is moved —
-   * same id, so a ref handed out earlier still resolves; otherwise copied.
-   * A move also untrashes: a file the sweep already trashed keeps its parents,
-   * so it still reads as in `_Transit`, and reparenting alone would leave it
-   * hidden in the PARA folder until Drive purged it.
-   */
-  async fromDrive(fileId: string, _account: string | undefined, meta: FileMeta, inTransit: boolean): Promise<SinkResult> {
+  /** Server-side, no bytes through the Worker. The caller has established the source is in this sink's account. */
+  async fromDrive(fileId: string, meta: FileMeta): Promise<SinkResult> {
     const drive = await this.drive();
-    const parent = this.ref.parentId;
-    if (drive instanceof DriveMcp) return driveResult(await drive.copy(fileId, parent, meta.name), this.ref.account, meta);
-    const id = encodeURIComponent(fileId);
-    if (inTransit) {
-      const transit = await findTransitFolder(drive, this.ctx.vault);
-      // Already where it is going: at most a rename.
-      const removeParents = transit && transit !== parent ? transit : undefined;
-      const file = (await drive.sendJson(
-        "PATCH",
-        `${DRIVE}/files/${id}`,
-        { name: meta.name, trashed: false },
-        {
-          ...(removeParents && { addParents: parent, removeParents }),
-          fields: DRIVE_RESULT_FIELDS,
-          supportsAllDrives: true,
-        },
-      )) as DriveResultJson;
-      return driveResult(file, this.ref.account, meta);
-    }
-    const file = (await drive.sendJson(
-      "POST",
-      `${DRIVE}/files/${id}/copy`,
-      { name: meta.name, parents: [parent] },
-      { fields: DRIVE_RESULT_FIELDS, supportsAllDrives: true },
-    )) as DriveResultJson;
-    return driveResult(file, this.ref.account, meta);
+    return driveResult(await drive.copy(fileId, this.ref.parentId, meta.name), this.ref.account, meta);
   }
 }
 
@@ -188,65 +124,35 @@ class TransitSink implements Sink {
 // ---- gmail ----------------------------------------------------------------
 
 class GmailDraftSink implements Sink {
-  readonly cap: FileCap = "gmailDraftAttachments";
-  /** Loaded once: precheck reads it to measure the room, put writes it back. */
-  private draft?: Promise<DraftForAttach>;
+  readonly cap: FileCap = "googleMcp";
+  private client?: Promise<GmailMcp>;
 
   constructor(
     readonly ref: Extract<SinkRef, { kind: "gmail-draft" }>,
     private ctx: FileContext,
   ) {}
 
-  private client?: Promise<GmailClient>;
-
-  private gmail(): Promise<GmailClient> {
+  private gmail(): Promise<GmailMcp> {
     return (this.client ??= this.ctx.gmail(this.ref.account));
   }
 
-  private load(gmail: GoogleClient): Promise<DraftForAttach> {
-    return (this.draft ??= loadDraftForAttach(gmail, this.ref.draftId));
-  }
-
-  /** The draft's own size narrows the cap; refused before the source is opened. */
-  async precheck(meta: FileMeta): Promise<void> {
-    const gmail = await this.gmail();
-    if (gmail instanceof GmailMcp) {
-      enforceCap(meta.size, "googleMcp", `"${meta.name}"`);
-      return gmail.assertNoAttachments(this.ref.draftId);
-    }
-    const room = draftAttachRoom(await this.load(gmail));
-    if (meta.size > room) {
-      throw new FileError(
-        413,
-        `"${meta.name}" is ${meta.size} bytes; draft "${this.ref.draftId}" has room for ${room} more before Gmail's ` +
-          "25 MB message limit. Send a Drive link in the body instead.",
-      );
-    }
+  /** Google drops the attachments a draft already has, so one that has any is refused before the source is opened. */
+  async precheck(): Promise<void> {
+    await (await this.gmail()).assertNoAttachments(this.ref.draftId);
   }
 
   async put(meta: FileMeta, body: SinkBody): Promise<SinkResult> {
-    const gmail = await this.gmail();
     try {
-      await this.precheck(meta);
+      // Again, right before the change: the draft may have been edited meanwhile.
+      await this.precheck();
     } catch (err) {
-      // Called without the transfer's precheck: release the bytes unread.
       if (!(body instanceof Uint8Array)) await body.cancel();
       throw err;
     }
-    if (gmail instanceof GmailMcp) {
-      const bytes = await readAll(body, "googleMcp", `"${meta.name}"`);
-      const attachment = { filename: meta.name, mimeType: meta.mimeType, base64: bytesToBase64(bytes) };
-      const result = await gmail.updateDraft(this.ref.draftId, { attachments: [attachment] });
-      return { name: meta.name, size: bytes.byteLength, result };
-    }
-    const draft = await this.load(gmail);
     const bytes = await readAll(body, this.cap, `"${meta.name}"`);
-    const { result, messageBytes } = await saveDraftWithAttachment(gmail, this.ref.draftId, draft, {
-      filename: meta.name,
-      mimeType: meta.mimeType,
-      base64: bytesToBase64(bytes),
-    });
-    return { name: meta.name, size: bytes.byteLength, result: { ...result, messageBytes } };
+    const attachment = { filename: meta.name, mimeType: meta.mimeType, base64: bytesToBase64(bytes) };
+    const result = await (await this.gmail()).updateDraft(this.ref.draftId, { attachments: [attachment] });
+    return { name: meta.name, size: bytes.byteLength, result };
   }
 }
 

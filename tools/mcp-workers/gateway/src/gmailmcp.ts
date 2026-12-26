@@ -1,5 +1,5 @@
-// Gmail through Google's MCP server, answering in the shapes the REST tools
-// gave. What the server cannot do is refused by name rather than half done:
+// Gmail through Google's MCP server, answering in the shapes the tools have
+// always given. What the server cannot do is refused by name rather than half done:
 //
 //   - delete a draft, a label or a filter, or put a message in or take it out
 //     of Trash or Spam by label;
@@ -10,12 +10,9 @@
 
 import type { StagedFile } from "./files/staging";
 import { FileError, type SinkBody } from "./files/types";
-import type { GoogleClient } from "./googleapi";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import type { MailFetch } from "./mailfetch";
 import { sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
-
-export type GmailClient = GoogleClient | GmailMcp;
 
 type Json = Record<string, unknown>;
 
@@ -31,9 +28,9 @@ const text = (value: unknown): string => (typeof value === "string" ? value : ""
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const object = (value: unknown): Json => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {});
 
-/** Refuses something REST could do and this server cannot. */
+/** Refuses something Gmail can do and this server cannot. */
 export function notOverMcp(what: string): FileError {
-  return new FileError(501, `this account is reached through Google's MCP server, which cannot ${what}. Nothing was changed; it can be done in Gmail itself.`);
+  return new FileError(501, `Google's MCP server cannot ${what}. Nothing was changed; it can be done in Gmail itself.`);
 }
 
 /**

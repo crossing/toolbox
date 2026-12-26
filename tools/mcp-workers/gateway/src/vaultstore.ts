@@ -97,8 +97,8 @@ CREATE TABLE IF NOT EXISTS audit (
   caller TEXT
 );
 -- Which linked account a *catalog service* uses, as opposed to which one its
--- account namespace defaults to. Gmail and Drive share the "google" namespace
--- but not the same mailbox: one Google link can be the mail account while
+-- account namespace defaults to. Gmail and Drive share the "google-mcp"
+-- namespace but not the same mailbox: one link can be the mail account while
 -- another is the Drive account. A row here overrides accounts.is_default for
 -- that one service; no row means "whatever the namespace defaults to".
 CREATE TABLE IF NOT EXISTS service_accounts (
@@ -106,8 +106,7 @@ CREATE TABLE IF NOT EXISTS service_accounts (
   account_service TEXT NOT NULL,
   label TEXT NOT NULL
 );
--- Small per-user values the gateway resolves once and reuses, such as the
--- Drive id of the old _Transit folder (files/transit.ts).
+-- Small per-user values the gateway sets once and reads again.
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -153,6 +152,27 @@ export class VaultStore {
     } catch {
       // already there
     }
+    this.moveGoogleServices();
+  }
+
+  /**
+   * Gmail and Drive once ran on the REST client's links. Once per vault, carry
+   * over which account each of them used, pinned or by default, so that the
+   * change of client does not also change the mailbox.
+   */
+  private moveGoogleServices(): void {
+    const done = "google.mcp-only";
+    if (this.getSetting(done)) return;
+    this.sql.exec(
+      `INSERT INTO service_accounts (service, account_service, label)
+         SELECT services.id, 'google', accounts.label
+         FROM accounts, (SELECT 'gmail' AS id UNION SELECT 'drive') AS services
+         WHERE accounts.service = 'google' AND accounts.is_default = 1
+       ON CONFLICT(service) DO NOTHING`,
+    );
+    this.sql.exec("UPDATE service_accounts SET account_service = 'google-mcp' WHERE service IN ('gmail', 'drive')");
+    this.sql.exec("DELETE FROM settings WHERE key LIKE 'google.route:%' OR key = 'files.transit:'");
+    this.setSetting(done, "1");
   }
 
   // Explicit toggles override the code-side defaults; unknown services in

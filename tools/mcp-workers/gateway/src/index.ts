@@ -31,11 +31,10 @@ import { DriveMcp } from "./drivemcp";
 import { receiveAttachmentMail } from "./attachmentmail";
 import { vaultFor, type Env } from "./env";
 import { MailFetch } from "./mailfetch";
-import { fileUrl, driveClientForUser, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
+import { fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
 import { signToken } from "./files/signed";
 import { FileError } from "./files/types";
 import { accountOrigin } from "./files/staging";
-import { listTransitFolders, transitCacheKey, trashExpired } from "./files/transit";
 import { FreeAgentClient } from "./freeagentapi";
 import {
   buildIdentityRedirect,
@@ -45,14 +44,11 @@ import {
   UpstreamError,
 } from "./google";
 import { GmailMcp } from "./gmailmcp";
-import { GoogleClient } from "./googleapi";
-import { resolveGoogleAccount } from "./googleroute";
 import { GoogleMcpClient } from "./googlemcp";
 import { handleFreeagentLinkCallback, handleLinkCallback, handleManage, handleManageCallback } from "./manage";
 import {
   defaultServiceToggles,
   FREEAGENT_ACCOUNT_SERVICE,
-  GOOGLE_ACCOUNT_SERVICE,
   GOOGLE_MCP_ACCOUNT_SERVICE,
   registerGatewayTools,
   SERVICES,
@@ -111,17 +107,11 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     approvals,
     approvalsUrl,
     canWrite: hasScope(props, WRITE_SCOPE),
-    googleClient: async (service, account) => {
-      await assertEnabled(service);
-      // Gmail and Drive share the "google" namespace but not necessarily
-      // the same account: each resolves its own pin before the namespace
-      // default. An explicit `account` argument still wins over both.
-      const acct = await vault.getAccountForService(GOOGLE_ACCOUNT_SERVICE, service, account);
-      if (!acct) throw new NoLinkedAccountError(service, account);
-      return new GoogleClient(tokenSource(GOOGLE_ACCOUNT_SERVICE, acct.label));
-    },
     googleMcpClient: async (service, account) => {
       await assertEnabled(service);
+      // The Google services share a namespace but not necessarily an account:
+      // each resolves its own pin before the namespace default. An explicit
+      // `account` argument still wins over both.
       const acct = await vault.getAccountForService(GOOGLE_MCP_ACCOUNT_SERVICE, service, account);
       if (!acct) throw new NoLinkedAccountError(service, account);
       return new GoogleMcpClient(tokenSource(GOOGLE_MCP_ACCOUNT_SERVICE, acct.label), boundFetch, async (call) => ({
@@ -131,8 +121,9 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     },
     gmailClient: async (account) => {
       await assertEnabled("gmail");
-      const { via, label } = await resolveGoogleAccount(vault, "gmail", account);
-      if (via === "rest") return ctx.googleClient("gmail", label);
+      const acct = await vault.getAccountForService(GOOGLE_MCP_ACCOUNT_SERVICE, "gmail", account);
+      if (!acct) throw new NoLinkedAccountError("gmail", account);
+      const { label } = acct;
       const mail = new MailFetch({
         vault,
         staging: stagingFor(env, email),
@@ -144,11 +135,7 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
       });
       return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined);
     },
-    driveClient: async (account) => {
-      await assertEnabled("drive");
-      const { via, label } = await resolveGoogleAccount(vault, "drive", account);
-      return via === "mcp" ? new DriveMcp(await ctx.googleMcpClient("drive", label)) : ctx.googleClient("drive", label);
-    },
+    driveClient: async (account) => new DriveMcp(await ctx.googleMcpClient("drive", account)),
     freeagentClient: async () => {
       await assertEnabled("freeagent");
       const acct = await vault.getAccountForService(FREEAGENT_ACCOUNT_SERVICE, "freeagent");
@@ -170,15 +157,11 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     listAccounts: async () => vault.listAccounts(),
     staging: () => stagingFor(env, email),
     accountOrigin: async (service, account) => {
-      if (service !== "freeagent") {
-        const google = await resolveGoogleAccount(vault, service, account);
-        return accountOrigin(google.accountService, google.label);
-      }
-      const acct = await vault.getAccountForService(FREEAGENT_ACCOUNT_SERVICE, service, account);
+      const namespace = service === "freeagent" ? FREEAGENT_ACCOUNT_SERVICE : GOOGLE_MCP_ACCOUNT_SERVICE;
+      const acct = await vault.getAccountForService(namespace, service, account);
       if (!acct) throw new NoLinkedAccountError(service, account);
-      return accountOrigin(FREEAGENT_ACCOUNT_SERVICE, acct.label);
+      return accountOrigin(namespace, acct.label);
     },
-    transitCache: vault,
     signFileUrl: async (req) => {
       // Checked here rather than left to signToken, so the model is told
       // what is missing instead of getting an opaque failure.
@@ -341,39 +324,6 @@ const oauthProvider = new OAuthProvider({
   scopesSupported: ["read", "write"],
 });
 
-/**
- * The daily sweep of the old Drive `_Transit` folder (wrangler.jsonc cron;
- * files/transit.ts says when it can go). Durable Objects cannot be
- * enumerated, so the allowlist is the list of users; a user whose vault has
- * never cached a `_Transit` id has never staged a file and costs no Drive
- * call. The folder is only ever in the default Drive account; every root-level `_Transit` there is swept, not just the
- * cached one, so a duplicate left by a find-or-create race still empties.
- * One user's failure is logged and the sweep moves on.
- */
-async function sweepTransit(env: Env, now: number): Promise<void> {
-  const emails = (env.ALLOWED_EMAILS ?? "")
-    .split(",")
-    .map((e) => e.trim().toLowerCase())
-    .filter((e) => e.length > 0);
-  for (const email of emails) {
-    try {
-      const vault = vaultFor(env, email);
-      if (!(await vault.getSetting(transitCacheKey()))) continue;
-      const drive = await driveClientForUser(env, email);
-      // Over MCP every trashing waits for the owner; what is left there is theirs to clear.
-      if (drive instanceof DriveMcp) continue;
-      for (const transitId of await listTransitFolders(drive)) {
-        const report = await trashExpired(drive, transitId, now);
-        if (report.trashed.length > 0 || report.failed.length > 0) {
-          console.log(`transit sweep: trashed ${report.trashed.length}, failed ${report.failed.length}`);
-        }
-      }
-    } catch (err) {
-      console.log(`transit sweep failed for one user: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-}
-
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Outside the OAuth provider altogether: a signed file URL is its own
@@ -385,8 +335,5 @@ export default {
   /** Mail for ATTACHMENT_ADDRESS, by an Email Routing rule. */
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     await receiveAttachmentMail(message, env);
-  },
-  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(sweepTransit(env, controller.scheduledTime));
   },
 } satisfies ExportedHandler<Env>;
