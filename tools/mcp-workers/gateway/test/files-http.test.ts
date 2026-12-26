@@ -66,7 +66,7 @@ interface Harness {
 }
 
 async function harness(
-  opts: { driveEnabled?: boolean; filesEnabled?: boolean; allowed?: string; linked?: boolean; respond?: (call: Call) => Response } = {},
+  opts: { driveEnabled?: boolean; filesEnabled?: boolean; allowed?: string; linked?: boolean; overMcp?: boolean; respond?: (call: Call) => Response } = {},
 ): Promise<Harness> {
   let ciphertext = await encryptJson(await importVaultKey(VAULT_KEY), { refreshToken: "fake-refresh" });
   // The vault's token cache runs for real over this one account row, so the
@@ -83,6 +83,7 @@ async function harness(
   const vault = {
     isServiceEnabled: async (service: string) => (service === "files" ? (opts.filesEnabled ?? true) : (opts.driveEnabled ?? true)),
     getAccountForService: async () => (opts.linked === false ? null : { label: USER, ciphertext }),
+    getSetting: async () => (opts.overMcp ? "mcp" : null),
     accessToken: (service: TokenService, label: string, o?: AccessTokenOptions) => broker!.accessToken(service, label, o),
   };
   const { bucket, objects } = fakeBucket();
@@ -92,6 +93,8 @@ async function harness(
     VAULT_KEY,
     GWS_CLIENT_ID: "fake-client",
     GWS_CLIENT_SECRET: "fake-secret",
+    GOOGLE_MCP_CLIENT_ID: "fake-mcp-client",
+    GOOGLE_MCP_CLIENT_SECRET: "fake-mcp-secret",
     TRANSIT_BUCKET: bucket,
     USER_VAULT: vaultNamespace(vault),
   } as unknown as Env;
@@ -278,6 +281,36 @@ describe("GET", () => {
     }
   });
 
+  describe("for an account reached through Google's MCP server", () => {
+    const overMcp = (tools: Record<string, unknown>) =>
+      harness({
+        overMcp: true,
+        respond: (c) => {
+          if (c.url.includes("oauth2")) return Response.json({ access_token: "fake-access", expires_in: 3600 });
+          const request = JSON.parse(c.body!) as { id: string; params: { name: string } };
+          return Response.json({ jsonrpc: "2.0", id: request.id, result: tools[request.params.name] });
+        },
+      });
+    const file = { structuredContent: { id: "FAKEfile01", title: "a.pdf", mimeType: "application/pdf", fileSize: "4" } };
+
+    it("serves the file from the MCP server, with no REST call", async () => {
+      const h = await overMcp({ get_file_metadata: file, download_file_content: { structuredContent: { content: btoa("%PDF") } } });
+      const res = await h.call(new Request(url(await token())));
+      expect([res.status, await res.text(), res.headers.get("content-length")]).toEqual([200, "%PDF", "4"]);
+      expect(h.calls.map((c) => new URL(c.url).hostname)).toEqual(["oauth2.googleapis.com", "drivemcp.googleapis.com", "drivemcp.googleapis.com"]);
+    });
+
+    it("404s a missing file and 502s any other refusal, without Google's words", async () => {
+      const refusal = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
+      for (const [text, status] of [["File not found: secret", 404], ["secret trouble", 502]] as const) {
+        const h = await overMcp({ get_file_metadata: refusal(text) });
+        const res = await h.call(new Request(url(await token())));
+        expect(res.status).toBe(status);
+        expect(await res.text()).not.toContain("secret");
+      }
+    });
+  });
+
   it("serves a staged file with Drive switched off and no account linked", async () => {
     const h = await harness({ driveEnabled: false, linked: false });
     await stagingFor(h.env, USER).put(STAGED.slice(8), { name: "scan é.pdf", mimeType: "application/pdf", size: 3 }, new TextEncoder().encode("abc"));
@@ -434,9 +467,11 @@ describe("contentDisposition", () => {
 describe("pinDriveAccount", () => {
   const vault = (labels: Record<string, string>, fallback: string | null) => ({
     calls: [] as (string | undefined)[],
+    getSetting: () => null,
     getAccountForService(accountService: string, service: string, label?: string) {
+      expect(service).toBe("drive");
+      if (accountService === "google-mcp") return null;
       this.calls.push(label);
-      expect([accountService, service]).toEqual(["google", "drive"]);
       if (label !== undefined) return labels[label] ? { label } : null;
       return fallback ? { label: fallback } : null;
     },

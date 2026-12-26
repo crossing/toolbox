@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { signToken } from "../src/crypto";
 import type { Env } from "../src/env";
 import { GOOGLE_MCP_READ_SCOPES, GOOGLE_MCP_WRITE_SCOPES, GOOGLE_READ_SCOPES, GOOGLE_TOKEN_URL, scopesAllowWrite } from "../src/google";
+import { routeKey } from "../src/googleroute";
 import { handleLinkCallback, handleManage } from "../src/manage";
 import { TokenBroker } from "../src/tokencache";
 import { VaultStore } from "../src/vaultstore";
@@ -114,9 +115,9 @@ describe("linking", () => {
   });
 
   it("offers nothing while the client is not configured", async () => {
-    expect(await managePage()).toContain("Link Google Calendar");
+    expect(await managePage()).toContain("Link for Google's MCP servers");
     env.GOOGLE_MCP_CLIENT_SECRET = undefined;
-    expect(await managePage()).not.toContain("Link Google Calendar");
+    expect(await managePage()).not.toContain("Link for Google's MCP servers");
     expect((await post("/manage/link", { client: "mcp" })).status).toBe(503);
   });
 
@@ -155,5 +156,40 @@ describe("a linked MCP account", () => {
   it("counts calendar.events, and nothing read-only, as write access", () => {
     expect(scopesAllowWrite(GOOGLE_MCP_READ_SCOPES)).toBe(false);
     expect(scopesAllowWrite(GOOGLE_MCP_WRITE_SCOPES)).toBe(true);
+  });
+});
+
+describe("switching Drive between REST and Google's MCP server", () => {
+  const route = (via: string, over: Record<string, string> = {}) => post("/manage/google-route", { service: "drive", label: OWNER, via, ...over });
+  const setting = () => store.getSetting(routeKey("drive", OWNER));
+
+  it("offers the switch only once the account is linked both ways, and switches back", async () => {
+    store.putAccount("google", OWNER, "sealed", GOOGLE_READ_SCOPES);
+    expect(await managePage()).not.toContain("/manage/google-route");
+    store.putAccount("google-mcp", OWNER, "sealed", GOOGLE_MCP_READ_SCOPES);
+    expect(await managePage()).toContain("Use Google&#39;s MCP server");
+    expect((await route("mcp")).status).toBe(303);
+    expect(setting()).toBe("mcp");
+    expect(await managePage()).toContain("Go back to REST");
+    await route("rest");
+    expect(setting()).toBeNull();
+  });
+
+  it("refuses to switch to a link that is missing, or that was made before Drive was asked for", async () => {
+    store.putAccount("google", OWNER, "sealed", GOOGLE_READ_SCOPES);
+    expect((await route("mcp")).status).toBe(400);
+    store.putAccount("google-mcp", OWNER, "sealed", ["https://www.googleapis.com/auth/calendar.events"]);
+    expect((await route("mcp")).status).toBe(400);
+    expect(await managePage()).toContain("re-link it for MCP");
+    expect(setting()).toBeNull();
+  });
+
+  it("refuses a service that has only one way, and anyone not signed in", async () => {
+    store.putAccount("google-mcp", OWNER, "sealed", GOOGLE_MCP_READ_SCOPES);
+    expect((await route("mcp", { service: "freeagent" })).status).toBe(400);
+    expect((await route("mcp", { service: "constructor" })).status).toBe(400);
+    cookie = "";
+    expect((await route("mcp")).status).toBe(401);
+    expect(setting()).toBeNull();
   });
 });

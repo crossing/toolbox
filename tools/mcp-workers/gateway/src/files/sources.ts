@@ -24,6 +24,7 @@
 import type { FreeAgentClient } from "../freeagentapi";
 import { attachExportFor, DRIVE, exportedFilename } from "../drive";
 import { GMAIL, parsePayload, type GmailPart } from "../gmail";
+import { DriveMcp, DriveNotFoundError, type DriveClient } from "../drivemcp";
 import { GoogleApiError, type GoogleClient } from "../googleapi";
 import { base64UrlToBytes } from "../mime";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
@@ -34,7 +35,7 @@ import { enforceCap, FileError, FILE_CAPS, readAll, type FileCap, type FileMeta,
 
 /** Everything sources and sinks resolve through; built per tool call from the gateway context. */
 export interface FileContext {
-  drive(account?: string): Promise<GoogleClient>;
+  drive(account?: string): Promise<DriveClient>;
   gmail(account?: string): Promise<GoogleClient>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
   freeagent(): Promise<FreeAgentClient>;
@@ -126,15 +127,18 @@ export const DRIVE_META_FIELDS = "id,name,mimeType,size,md5Checksum,parents";
  * that was asked and how to pick another — the likeliest mistake on a gateway
  * with several Drive accounts linked (see fetchDriveAttachment).
  */
-export async function getDriveFileMeta(client: GoogleClient, fileId: string, account?: string): Promise<DriveFileMeta> {
+export async function getDriveFileMeta(client: DriveClient, fileId: string, account?: string): Promise<DriveFileMeta> {
   let meta: { id?: string; name?: string; mimeType?: string; size?: string; md5Checksum?: string; parents?: string[] };
   try {
-    meta = (await client.getJson(`${DRIVE}/files/${encodeURIComponent(fileId)}`, {
-      fields: DRIVE_META_FIELDS,
-      supportsAllDrives: true,
-    })) as typeof meta;
+    meta =
+      client instanceof DriveMcp
+        ? await client.get(fileId)
+        : ((await client.getJson(`${DRIVE}/files/${encodeURIComponent(fileId)}`, {
+            fields: DRIVE_META_FIELDS,
+            supportsAllDrives: true,
+          })) as typeof meta);
   } catch (err) {
-    if (err instanceof GoogleApiError && err.status === 404) {
+    if (err instanceof DriveNotFoundError || (err instanceof GoogleApiError && err.status === 404)) {
       throw new FileError(
         404,
         `Drive file "${fileId}" was not found in ${accountHint(account, "Drive")}. It may belong to another ` +
@@ -163,7 +167,7 @@ export async function getDriveFileMeta(client: GoogleClient, fileId: string, acc
 class DriveSource implements Source {
   readonly driveFileId: string;
   readonly driveAccount?: string;
-  private client?: Promise<GoogleClient>;
+  private client?: Promise<DriveClient>;
   private meta?: Promise<FileMeta>;
   /** A native file's export, held between stat() and open(). */
   private exported?: Uint8Array;
@@ -181,7 +185,7 @@ class DriveSource implements Source {
     return this.ctx.origin("drive", this.ref.account);
   }
 
-  private drive(): Promise<GoogleClient> {
+  private drive(): Promise<DriveClient> {
     return (this.client ??= this.ctx.drive(this.ref.account));
   }
 
@@ -198,7 +202,10 @@ class DriveSource implements Source {
     const chosen = googleNative ? (this.opts.exportMimeType ?? attachExportFor(raw.mimeType)?.mimeType) : undefined;
     if (chosen) {
       const name = exportedFilename(raw.name, chosen);
-      const stream = await drive.getStream(`${DRIVE}/files/${encodeURIComponent(raw.id)}/export`, { mimeType: chosen });
+      const stream =
+        drive instanceof DriveMcp
+          ? await drive.download(raw.id, { name, exportMime: chosen })
+          : await drive.getStream(`${DRIVE}/files/${encodeURIComponent(raw.id)}/export`, { mimeType: chosen });
       this.exported = await readAll(stream, this.opts.cap ?? "driveExport", `the export of "${name}"`);
       return { name, mimeType: chosen, size: this.exported.byteLength, exportedFrom: raw.mimeType };
     }
@@ -216,7 +223,9 @@ class DriveSource implements Source {
       this.exported = undefined;
       return { meta, body: bytesStream(bytes) };
     }
-    const body = await (await this.drive()).getStream(`${DRIVE}/files/${encodeURIComponent(this.ref.fileId)}`, {
+    const drive = await this.drive();
+    if (drive instanceof DriveMcp) return { meta, body: bytesStream(await drive.download(this.ref.fileId, meta)) };
+    const body = await drive.getStream(`${DRIVE}/files/${encodeURIComponent(this.ref.fileId)}`, {
       alt: "media",
       supportsAllDrives: true,
     });
