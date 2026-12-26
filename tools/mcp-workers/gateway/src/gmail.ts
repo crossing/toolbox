@@ -7,7 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { fetchDriveAttachment, multipartBody } from "./drive";
 import type { DriveClient, GetDriveClient } from "./drivemcp";
-import { FILE_CAPS } from "./files/types";
+import { FILE_CAPS, readAll } from "./files/types";
 import { partialFileContext } from "./files/sources";
 import { transfer } from "./files/transfer";
 import { GmailMcp, KEEP_NONE, notOverMcp, plainAddresses, type DraftFields, type GmailClient } from "./gmailmcp";
@@ -18,6 +18,7 @@ import {
   base64UrlToBytes,
   buildMimeMessage,
   buildReferences,
+  bytesToBase64,
   bytesToLatin1,
   deriveReplySubject,
   encodeAddressList,
@@ -246,14 +247,20 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     "gmail_get_attachment",
     {
       description:
-        "Download one attachment (find message_id and attachment_id via gmail_get_message). Returns base64 data; capped at ~1MB.",
+        "Download one attachment (find message_id and attachment_id via gmail_get_message). Returns base64 data; capped at ~1MB. For an account reached through Google's MCP server the file is fetched by mail: the first one of a message can take half a minute, and may need the owner's approval.",
       inputSchema: z.object({ message_id: z.string(), attachment_id: z.string(), account: ACCOUNT_PARAM }),
       annotations: READ_ONLY,
     },
     async ({ message_id, attachment_id, account }) =>
       run(async () => {
         const client = await getClient(account);
-        if (client instanceof GmailMcp) throw notOverMcp("download an attachment");
+        if (client instanceof GmailMcp) {
+          const { file, open } = await client.attachment(message_id, attachment_id);
+          if (file.size > ATTACHMENT_BYTE_CAP) {
+            throw new GoogleApiError(413, `attachment is ${file.size} bytes; cap is ${ATTACHMENT_BYTE_CAP}`);
+          }
+          return { size: file.size, base64: bytesToBase64(await readAll(await open(), "gmailAttachmentRead", `"${file.name}"`)) };
+        }
         const att = (await client.getJson(`${GMAIL}/messages/${message_id}/attachments/${attachment_id}`)) as {
           size?: number;
           data?: string;

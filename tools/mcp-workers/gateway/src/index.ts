@@ -28,7 +28,9 @@ import {
 } from "@toolbox/mcp-shared";
 import { Approvals } from "./approvals";
 import { DriveMcp } from "./drivemcp";
+import { receiveAttachmentMail } from "./attachmentmail";
 import { vaultFor, type Env } from "./env";
+import { MailFetch } from "./mailfetch";
 import { fileUrl, driveClientForUser, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
 import { signToken } from "./files/signed";
 import { FileError } from "./files/types";
@@ -130,7 +132,17 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     gmailClient: async (account) => {
       await assertEnabled("gmail");
       const { via, label } = await resolveGoogleAccount(vault, "gmail", account);
-      return via === "mcp" ? new GmailMcp(await ctx.googleMcpClient("gmail", label)) : ctx.googleClient("gmail", label);
+      if (via === "rest") return ctx.googleClient("gmail", label);
+      const mail = new MailFetch({
+        vault,
+        staging: stagingFor(env, email),
+        approvals,
+        approvalsUrl,
+        account: label,
+        address: env.ATTACHMENT_ADDRESS?.trim(),
+        sent: (messageId) => ctx.audit("gmail_forward_to_gateway", `message ${messageId}, for its attachments`, "ok"),
+      });
+      return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined);
     },
     driveClient: async (account) => {
       await assertEnabled("drive");
@@ -369,6 +381,10 @@ export default {
     const files = await handleFilesRequest(request, env);
     if (files) return files;
     return oauthProvider.fetch(request, env, ctx);
+  },
+  /** Mail for ATTACHMENT_ADDRESS, by an Email Routing rule. */
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    await receiveAttachmentMail(message, env);
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(sweepTransit(env, controller.scheduledTime));

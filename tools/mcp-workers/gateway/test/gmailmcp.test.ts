@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { transfer } from "../src/files/transfer";
+import { makeSource } from "../src/files/sources";
 import { FILE_CAPS } from "../src/files/types";
 import { registerGmailReadTools, registerGmailWriteTools } from "../src/gmail";
 import { GmailMcp, plainAddresses } from "../src/gmailmcp";
@@ -315,5 +316,46 @@ describe("labels and filters", () => {
     expect(isError).toBe(true);
     expect(text).toContain("Google's MCP server");
     expect(google.calls).toEqual([]);
+  });
+});
+
+describe("an attachment, once it can be fetched by mail", () => {
+  const file = { id: "FAKE-staged", name: "c.pdf", mimeType: "application/pdf", size: 3, expiresAt: 0 };
+  const fetching = (size = 3) => {
+    const { gmail } = server();
+    const asked: string[][] = [];
+    const mail = {
+      attachment: async (_gmail: unknown, messageId: string, id: string) => (asked.push([messageId, id]), { ...file, size }),
+      open: async (id: string) => (expect(id).toBe("FAKE-staged"), { file, body: bytes("abc") }),
+    };
+    (gmail as unknown as { mail: unknown }).mail = mail;
+    return { gmail, asked };
+  };
+  const tool = async (gmail: GmailMcp) => {
+    const handlers = new Map<string, (args: Args) => Promise<{ content: { text: string }[]; isError?: boolean }>>();
+    registerGmailReadTools({ registerTool: (n: string, _c: unknown, h: never) => handlers.set(n, h) } as never, async () => gmail);
+    return handlers.get("gmail_get_attachment")!({ message_id: "FAKE-m1", attachment_id: "FAKE-a1" });
+  };
+
+  it("gmail_get_attachment answers as it does over REST", async () => {
+    const { gmail, asked } = fetching();
+    const result = await tool(gmail);
+    expect(JSON.parse(result.content[0]!.text)).toEqual({ size: 3, base64: "YWJj" });
+    expect(asked).toEqual([["FAKE-m1", "FAKE-a1"]]);
+  });
+
+  it("the inline cap still holds", async () => {
+    const result = await tool(fetching(5_000_000).gmail);
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/cap is/);
+  });
+
+  it("a gmail: ref can be filed", async () => {
+    const { gmail, asked } = fetching();
+    const source = makeSource({ kind: "gmail", messageId: "FAKE-m1", attachmentId: "FAKE-a1" }, { gmail: async () => gmail } as never);
+    const { meta, body } = await source.open();
+    expect(meta).toMatchObject({ name: "c.pdf", mimeType: "application/pdf", size: 3 });
+    expect(await new Response(body as BodyInit).text()).toBe("abc");
+    expect(asked).toHaveLength(1);
   });
 });

@@ -36,6 +36,28 @@ export interface AuditEntry {
 /** `deciding` is held only while the gateway passes a decision to Google. */
 export type ApprovalStatus = "waiting" | "deciding" | "done" | "refused" | "failed" | "expired";
 
+/** One attachment of a fetched mail, in staging. */
+export interface MailFile {
+  id: string;
+  name: string;
+}
+
+/** A message forwarded to the gateway for its attachments (mailfetch.ts). */
+export interface MailFetchRow {
+  /** SHA-256 of the one-time code the mail carries. */
+  codeHash: string;
+  account: string;
+  messageId: string;
+  sentAt: number;
+  /** Set when Google held the forward for the owner. */
+  approvalId?: string;
+  /** Set once, when the mail has arrived. */
+  files?: MailFile[];
+  finishedAt?: number;
+  /** Why the mail that arrived was refused. */
+  error?: string;
+}
+
 /** A call waiting for the owner (approvals.ts). What it would do is in the ciphertext. */
 export interface ApprovalRow {
   id: string;
@@ -89,6 +111,18 @@ CREATE TABLE IF NOT EXISTS service_accounts (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+-- Messages forwarded to the gateway for their attachments (mailfetch.ts).
+CREATE TABLE IF NOT EXISTS mail_fetches (
+  code_hash TEXT PRIMARY KEY,
+  account TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  approval_id TEXT,
+  files TEXT,
+  finished_at INTEGER,
+  error TEXT,
+  UNIQUE (account, message_id)
 );
 -- Calls Google holds until the owner approves them (approvals.ts).
 CREATE TABLE IF NOT EXISTS approvals (
@@ -278,7 +312,11 @@ export class VaultStore {
     this.sql.exec("DELETE FROM accounts WHERE service = ? AND label = ?", service, label);
     this.sql.exec("DELETE FROM service_accounts WHERE account_service = ? AND label = ?", service, label);
     // Only Google's MCP servers ask for approvals, so only that link has any.
-    if (service === "google-mcp") this.sql.exec("DELETE FROM approvals WHERE account = ?", label);
+    // Its fetched attachments go too; manage.ts deletes the files themselves.
+    if (service === "google-mcp") {
+      this.sql.exec("DELETE FROM approvals WHERE account = ?", label);
+      this.sql.exec("DELETE FROM mail_fetches WHERE account = ?", label);
+    }
     // Unlinking the default promotes the oldest remaining account so the
     // no-account-parameter path keeps working.
     if (wasDefault.length > 0 && wasDefault[0]!.is_default === 1) {
@@ -364,6 +402,65 @@ export class VaultStore {
     this.sql.exec("UPDATE approvals SET status = ?, ciphertext = ? WHERE id = ? AND status = 'deciding'", status, ciphertext, id);
   }
 
+  /**
+   * Opens a request for a message's attachments, unless one stands: then that
+   * one is returned and nothing changes. A request sent before `lostBefore`
+   * that neither arrived nor waits for the owner is replaced.
+   */
+  beginMailFetch(row: Pick<MailFetchRow, "codeHash" | "account" | "messageId" | "sentAt">, lostBefore: number): MailFetchRow | null {
+    // The latest a file can still be staged: held for 7 days, then kept for 7.
+    this.sql.exec("DELETE FROM mail_fetches WHERE sent_at < ?", row.sentAt - 15 * 24 * 60 * 60 * 1000);
+    this.sql.exec(
+      `DELETE FROM mail_fetches WHERE account = ? AND message_id = ? AND sent_at < ?
+       AND approval_id IS NULL AND files IS NULL AND error IS NULL`,
+      row.account,
+      row.messageId,
+      lostBefore,
+    );
+    const standing = this.sql
+      .exec("SELECT * FROM mail_fetches WHERE account = ? AND message_id = ?", row.account, row.messageId)
+      .toArray();
+    if (standing.length > 0) return toMailFetch(standing[0]!);
+    this.sql.exec(
+      "INSERT INTO mail_fetches (code_hash, account, message_id, sent_at) VALUES (?, ?, ?, ?)",
+      row.codeHash,
+      row.account,
+      row.messageId,
+      row.sentAt,
+    );
+    return null;
+  }
+
+  getMailFetch(codeHash: string): MailFetchRow | null {
+    const rows = this.sql.exec("SELECT * FROM mail_fetches WHERE code_hash = ?", codeHash).toArray();
+    return rows.length === 0 ? null : toMailFetch(rows[0]!);
+  }
+
+  holdMailFetch(codeHash: string, approvalId: string): void {
+    this.sql.exec("UPDATE mail_fetches SET approval_id = ? WHERE code_hash = ?", approvalId, codeHash);
+  }
+
+  /** Records what arrived: true for the first mail only, and never for a request that is gone. */
+  finishMailFetch(codeHash: string, files: MailFile[], now: number): boolean {
+    const rows = this.sql
+      .exec(
+        "UPDATE mail_fetches SET files = ?, finished_at = ? WHERE code_hash = ? AND files IS NULL AND error IS NULL RETURNING code_hash",
+        JSON.stringify(files),
+        now,
+        codeHash,
+      )
+      .toArray();
+    return rows.length > 0;
+  }
+
+  failMailFetch(codeHash: string, error: string): void {
+    this.sql.exec("UPDATE mail_fetches SET error = ? WHERE code_hash = ? AND files IS NULL", error, codeHash);
+  }
+
+  dropMailFetch(codeHash: string): void {
+    this.sql.exec("DELETE FROM mail_fetches WHERE code_hash = ?", codeHash);
+  }
+
   appendAudit(entry: AuditEntry): void {
     this.sql.exec(
       "INSERT INTO audit (ts, tool, summary, status, caller) VALUES (?, ?, ?, ?, ?)",
@@ -387,6 +484,19 @@ export class VaultStore {
         ...(typeof row.caller === "string" ? { caller: parseCaller(row.caller) } : {}),
       }));
   }
+}
+
+function toMailFetch(row: Record<string, unknown>): MailFetchRow {
+  return {
+    codeHash: row.code_hash as string,
+    account: row.account as string,
+    messageId: row.message_id as string,
+    sentAt: row.sent_at as number,
+    ...(typeof row.approval_id === "string" && { approvalId: row.approval_id }),
+    ...(typeof row.files === "string" && { files: JSON.parse(row.files) as MailFile[] }),
+    ...(typeof row.finished_at === "number" && { finishedAt: row.finished_at }),
+    ...(typeof row.error === "string" && { error: row.error }),
+  };
 }
 
 function toApproval(row: Record<string, unknown>): ApprovalRow {
