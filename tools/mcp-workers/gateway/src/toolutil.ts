@@ -7,7 +7,7 @@ import { z } from "zod";
 import { FileError } from "./files/types";
 import { FreeAgentApiError, FreeAgentUpstreamError } from "./freeagentapi";
 import { GoogleApiError } from "./googleapi";
-import { GoogleMcpError } from "./googlemcp";
+import { ApprovalPendingError, GoogleMcpError } from "./googlemcp";
 import { UpstreamError } from "./google";
 
 // Multi-account tools all take the same optional selector.
@@ -121,10 +121,28 @@ export function asError(err: unknown) {
   return { content: [{ type: "text" as const, text }], isError: true };
 }
 
+/** Marks an answer that means "not done yet", for the audit log. */
+export const WAITING_META = "gateway/waitingForApproval";
+
+function asWaiting(err: ApprovalPendingError) {
+  return {
+    ...asResult({
+      status: "waiting_for_approval",
+      approval_id: err.approvalId,
+      url: err.url,
+      note:
+        "Google wants the account owner to approve this, so nothing has changed yet. Give them the url and say what it is for. " +
+        "Do not repeat the call. When they have decided, call gateway_approval_result with approval_id.",
+    }),
+    _meta: { [WAITING_META]: true },
+  };
+}
+
 export async function run(fn: () => Promise<unknown>) {
   try {
     return asResult(await fn());
   } catch (err) {
+    if (err instanceof ApprovalPendingError) return asWaiting(err);
     return asError(err);
   }
 }

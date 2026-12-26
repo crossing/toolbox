@@ -16,6 +16,7 @@ import {
 import { McpServer } from "@modelcontextprotocol/server";
 import { statelessMcpHandler } from "@toolbox/mcp-shared/src/mcphandler";
 import {
+  boundFetch,
   decodeAuthRequest,
   encodeAuthRequest,
   escapeHtml,
@@ -25,6 +26,7 @@ import {
   WRITE_SCOPE,
   type OwnerProps,
 } from "@toolbox/mcp-shared";
+import { Approvals } from "./approvals";
 import { vaultFor, type Env } from "./env";
 import { fileUrl, googleClientForUser, grantStoreFor, handleFilesRequest, pinDriveAccount } from "./files/http";
 import { signToken } from "./files/signed";
@@ -96,8 +98,12 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     }
     return source;
   };
+  const approvals = new Approvals(vault, env.VAULT_KEY);
+  const approvalsUrl = `${env.PUBLIC_ORIGIN ?? ""}/manage/approvals`;
   const ctx: GatewayToolContext = {
     email,
+    approvals,
+    approvalsUrl,
     canWrite: hasScope(props, WRITE_SCOPE),
     googleClient: async (service, account) => {
       await assertEnabled(service);
@@ -112,7 +118,10 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
       await assertEnabled(service);
       const acct = await vault.getAccountForService(GOOGLE_MCP_ACCOUNT_SERVICE, service, account);
       if (!acct) throw new NoLinkedAccountError(service, account);
-      return new GoogleMcpClient(tokenSource(GOOGLE_MCP_ACCOUNT_SERVICE, acct.label));
+      return new GoogleMcpClient(tokenSource(GOOGLE_MCP_ACCOUNT_SERVICE, acct.label), boundFetch, async (call) => ({
+        id: await approvals.hold(service, acct.label, call),
+        url: approvalsUrl,
+      }));
     },
     freeagentClient: async () => {
       await assertEnabled("freeagent");

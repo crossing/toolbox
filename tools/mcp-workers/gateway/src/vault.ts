@@ -19,7 +19,14 @@ import { DurableObject } from "cloudflare:workers";
 import { claimGrant, getGrant, putGrant, type FileUrlGrant, type StoredGrant } from "./files/signed";
 import type { Env } from "./env";
 import { TokenBroker, type AccessTokenOptions, type AccessTokenResult, type TokenService } from "./tokencache";
-import { VaultStore, type AccountInfo, type AuditEntry, type CatalogConfig } from "./vaultstore";
+import {
+  VaultStore,
+  type AccountInfo,
+  type ApprovalRow,
+  type ApprovalStatus,
+  type AuditEntry,
+  type CatalogConfig,
+} from "./vaultstore";
 
 export type { AccountInfo, AuditEntry, CatalogConfig } from "./vaultstore";
 
@@ -112,6 +119,30 @@ export class UserVault extends DurableObject<Env> {
   /** Single use for a PUT URL: true for exactly one caller, never after expiry. */
   claimFileGrant(jti: string, now: number): boolean {
     return claimGrant(this.ctx.storage.sql, jti, now);
+  }
+
+  putApproval(row: ApprovalRow): void {
+    this.store.putApproval(row);
+  }
+
+  getApproval(id: string): ApprovalRow | null {
+    return this.store.getApproval(id);
+  }
+
+  listApprovals(limit: number): ApprovalRow[] {
+    return this.store.listApprovals(limit);
+  }
+
+  countWaitingApprovals(now: number): number {
+    return this.store.countWaitingApprovals(now);
+  }
+
+  claimApproval(id: string, now: number): boolean {
+    return this.store.claimApproval(id, now);
+  }
+
+  finishApproval(id: string, status: ApprovalStatus, ciphertext: string): void {
+    this.store.finishApproval(id, status, ciphertext);
   }
 
   appendAudit(entry: AuditEntry): void {

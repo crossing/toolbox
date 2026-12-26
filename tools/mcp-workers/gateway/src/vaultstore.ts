@@ -33,6 +33,24 @@ export interface AuditEntry {
   caller?: CallerInfo;
 }
 
+/** `deciding` is held only while the gateway passes a decision to Google. */
+export type ApprovalStatus = "waiting" | "deciding" | "done" | "refused" | "failed" | "expired";
+
+/** A call waiting for the owner (approvals.ts). What it would do is in the ciphertext. */
+export interface ApprovalRow {
+  id: string;
+  /** Catalog service id. */
+  service: string;
+  /** Linked-account label it would run as. */
+  account: string;
+  tool: string;
+  status: ApprovalStatus;
+  createdAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  ciphertext: string;
+}
+
 export const VAULT_SCHEMA = `
 CREATE TABLE IF NOT EXISTS services (
   service TEXT PRIMARY KEY,
@@ -71,6 +89,18 @@ CREATE TABLE IF NOT EXISTS service_accounts (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+-- Calls Google holds until the owner approves them (approvals.ts).
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  service TEXT NOT NULL,
+  account TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  ciphertext TEXT NOT NULL
 );
 `;
 
@@ -247,6 +277,8 @@ export class VaultStore {
       .toArray();
     this.sql.exec("DELETE FROM accounts WHERE service = ? AND label = ?", service, label);
     this.sql.exec("DELETE FROM service_accounts WHERE account_service = ? AND label = ?", service, label);
+    // Only Google's MCP servers ask for approvals, so only that link has any.
+    if (service === "google-mcp") this.sql.exec("DELETE FROM approvals WHERE account = ?", label);
     // Unlinking the default promotes the oldest remaining account so the
     // no-account-parameter path keeps working.
     if (wasDefault.length > 0 && wasDefault[0]!.is_default === 1) {
@@ -277,6 +309,61 @@ export class VaultStore {
     );
   }
 
+  /** Also clears out requests that ended or lapsed over a week ago. */
+  putApproval(row: ApprovalRow): void {
+    this.sql.exec("DELETE FROM approvals WHERE expires_at < ?", row.createdAt - 7 * 24 * 60 * 60 * 1000);
+    this.sql.exec(
+      `INSERT INTO approvals (id, service, account, tool, status, created_at, expires_at, ciphertext)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      row.id,
+      row.service,
+      row.account,
+      row.tool,
+      row.status,
+      row.createdAt,
+      row.expiresAt,
+      row.ciphertext,
+    );
+  }
+
+  getApproval(id: string): ApprovalRow | null {
+    const rows = this.sql.exec("SELECT * FROM approvals WHERE id = ?", id).toArray();
+    return rows.length === 0 ? null : toApproval(rows[0]!);
+  }
+
+  /** Newest first, with everything still waiting ahead of the rest. */
+  listApprovals(limit: number): ApprovalRow[] {
+    return this.sql
+      .exec("SELECT * FROM approvals ORDER BY status = 'waiting' DESC, created_at DESC LIMIT ?", limit)
+      .toArray()
+      .map(toApproval);
+  }
+
+  countWaitingApprovals(now: number): number {
+    const rows = this.sql
+      .exec("SELECT COUNT(*) AS n FROM approvals WHERE status = 'waiting' AND expires_at > ?", now)
+      .toArray();
+    return rows[0]!.n as number;
+  }
+
+  /** The right to act on a decision: true for exactly one caller, never after expiry. */
+  claimApproval(id: string, now: number): boolean {
+    const rows = this.sql
+      .exec(
+        `UPDATE approvals SET status = 'deciding', decided_at = ?
+         WHERE id = ? AND status = 'waiting' AND expires_at > ? RETURNING id`,
+        now,
+        id,
+        now,
+      )
+      .toArray();
+    return rows.length > 0;
+  }
+
+  finishApproval(id: string, status: ApprovalStatus, ciphertext: string): void {
+    this.sql.exec("UPDATE approvals SET status = ?, ciphertext = ? WHERE id = ? AND status = 'deciding'", status, ciphertext, id);
+  }
+
   appendAudit(entry: AuditEntry): void {
     this.sql.exec(
       "INSERT INTO audit (ts, tool, summary, status, caller) VALUES (?, ?, ?, ?, ?)",
@@ -300,6 +387,20 @@ export class VaultStore {
         ...(typeof row.caller === "string" ? { caller: parseCaller(row.caller) } : {}),
       }));
   }
+}
+
+function toApproval(row: Record<string, unknown>): ApprovalRow {
+  return {
+    id: row.id as string,
+    service: row.service as string,
+    account: row.account as string,
+    tool: row.tool as string,
+    status: row.status as ApprovalStatus,
+    createdAt: row.created_at as number,
+    expiresAt: row.expires_at as number,
+    ...(typeof row.decided_at === "number" && { decidedAt: row.decided_at }),
+    ciphertext: row.ciphertext as string,
+  };
 }
 
 function parseCaller(text: string): CallerInfo {

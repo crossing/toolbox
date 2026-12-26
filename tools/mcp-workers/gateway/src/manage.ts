@@ -10,6 +10,7 @@
 
 import { escapeHtml } from "@toolbox/mcp-shared";
 import { page, pill } from "./html";
+import { handleApprovalsManage } from "./manage-approvals";
 import { handleSmsManage } from "./manage-sms";
 import { handleWhatsappManage } from "./manage-whatsapp";
 import { encryptJson, decryptJson, importVaultKey, randomToken, signToken, verifyToken } from "./crypto";
@@ -176,7 +177,7 @@ function renderAuditRows(audit: AuditEntry[]): string {
       (entry) => `<tr>
       <td class="muted mono">${escapeHtml(new Date(entry.ts).toISOString().replace("T", " ").slice(0, 19))}</td>
       <td class="mono">${escapeHtml(entry.tool)}</td>
-      <td>${pill(entry.status, entry.status === "ok" ? "ok" : "err")}</td>
+      <td>${pill(entry.status, entry.status === "ok" ? "ok" : entry.status === "error" ? "err" : "warn")}</td>
       <td>${renderCaller(entry.caller)}</td>
       <td class="muted mono">${escapeHtml(entry.summary)}</td>
     </tr>`,
@@ -224,6 +225,7 @@ function renderManagePage(
   serviceAccounts: Record<string, string>,
   audit: AuditEntry[],
   googleMcpAvailable: boolean,
+  waitingApprovals: number,
 ): string {
   const serviceRows = SERVICES.map((svc) => {
     const enabled = services[svc.id] ?? svc.defaultEnabled;
@@ -282,7 +284,16 @@ function renderManagePage(
           )
           .join("\n");
 
-  return `<section class="card">
+  const approvals =
+    googleMcpAvailable || waitingApprovals > 0
+      ? `<section class="card">
+  <h2>Approvals</h2>
+  <p>${waitingApprovals > 0 ? pill(`${waitingApprovals} waiting`, "warn") : `<span class="muted">Nothing is waiting for you.</span>`}
+  <a href="/manage/approvals">Open approvals&nbsp;→</a></p>
+</section>`
+      : "";
+
+  return `${approvals}<section class="card">
   <h2>Services</h2>
   <p class="hint">What the connector offers. <strong>Disabling takes effect immediately</strong>,
   including in conversations already open — the check runs on every tool call. <strong>Enabling
@@ -607,6 +618,10 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
 
   const email = await sessionEmail(request, env);
 
+  if (url.pathname === "/manage/approvals" || url.pathname.startsWith("/manage/approvals/")) {
+    return handleApprovalsManage(request, env, url, email);
+  }
+
   if (url.pathname === "/manage/whatsapp" || url.pathname.startsWith("/manage/whatsapp/")) {
     return handleWhatsappManage(request, env, url, email);
   }
@@ -638,6 +653,7 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
         config.serviceAccounts,
         audit,
         googleLinkConfig(env, "mcp", false) !== null,
+        await vault.countWaitingApprovals(Date.now()),
       ),
       { who: whoBar(email) },
     );
