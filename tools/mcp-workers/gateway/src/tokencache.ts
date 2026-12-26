@@ -30,7 +30,7 @@ import type { VaultBlob } from "./manage";
 import { NoLinkedAccountError } from "./toolutil";
 
 /** Account namespaces whose tokens the vault refreshes (registry.ts *_ACCOUNT_SERVICE). */
-export type TokenService = "freeagent" | "google" | "google-mcp";
+export type TokenService = "freeagent" | "google-mcp";
 
 export interface AccessToken {
   accessToken: string;
@@ -76,8 +76,6 @@ export interface TokenEnv {
   VAULT_KEY: string;
   FREEAGENT_CLIENT_ID: string;
   FREEAGENT_CLIENT_SECRET: string;
-  GWS_CLIENT_ID: string;
-  GWS_CLIENT_SECRET: string;
   GOOGLE_MCP_CLIENT_ID?: string;
   GOOGLE_MCP_CLIENT_SECRET?: string;
 }
@@ -131,8 +129,7 @@ export class TokenBroker {
     return this.key;
   }
 
-  private googleClient(service: "google" | "google-mcp"): { clientId: string; clientSecret: string } {
-    if (service === "google") return { clientId: this.env.GWS_CLIENT_ID, clientSecret: this.env.GWS_CLIENT_SECRET };
+  private googleClient(): { clientId: string; clientSecret: string } {
     const { GOOGLE_MCP_CLIENT_ID: clientId, GOOGLE_MCP_CLIENT_SECRET: clientSecret } = this.env;
     if (!clientId || !clientSecret) {
       throw new UpstreamError("the Google MCP client is not configured on this gateway (GOOGLE_MCP_CLIENT_ID / GOOGLE_MCP_CLIENT_SECRET)");
@@ -180,7 +177,7 @@ export class TokenBroker {
             })
           : await refreshUpstream({
               // A refresh token only works with the client that issued it.
-              ...this.googleClient(service),
+              ...this.googleClient(),
               refreshToken: blob.refreshToken,
               now,
               fetcher: this.fetcher,

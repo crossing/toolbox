@@ -8,7 +8,7 @@ import { accountOrigin, newStagedId, StagingArea } from "../src/files/staging";
 import { transfer } from "../src/files/transfer";
 import { FILE_CAPS, FileError } from "../src/files/types";
 import { handleManage } from "../src/manage";
-import { bytes, fakeContext, fakeGoogle, fakeVault, text, type GCall } from "./files-fake";
+import { bytes, driveServer, fakeContext, fakeVault, text } from "./files-fake";
 import { fakeBucket } from "./r2fake";
 
 const PDF = "application/pdf";
@@ -106,61 +106,40 @@ describe("StagingArea", () => {
   });
 });
 
-/** A Drive that accepts uploads and reports `md5` for them. */
-const uploads = (md5: string | undefined) =>
-  fakeGoogle((c: GCall) => {
-    if (c.op === "startResumableUpload") return "https://upload.example.test/session";
-    if (c.op === "uploadToSession") return { id: "FAKEfiled01", name: "scan.pdf", size: String(c.bytes!.byteLength), ...(md5 && { md5Checksum: md5 }) };
-    throw new Error(`unexpected ${c.op} ${c.url}`);
-  });
-
 describe("filing a staged file into Drive", () => {
-  async function file(md5: string | undefined, parentId = "FAKEpara01") {
+  async function file(override: Parameters<typeof driveServer>[1] = {}, parentId = "FAKEpara01") {
     const { staging, objects, bucket } = area();
     const id = newStagedId();
-    await staging.put(id, abc, bytes("abc"), "google:first@example.test");
-    const drive = uploads(md5);
-    const ctx = fakeContext({ drive: drive.client, staging });
-    const run = transfer({ kind: "transit", id }, { kind: "drive-folder", parentId }, ctx, { name: "2026-12-26 scan.pdf" });
-    return { run, id, objects, drive, bucket, staging };
+    await staging.put(id, abc, bytes("abc"), "google-mcp:first@example.test");
+    const google = driveServer([], override);
+    const ctx = fakeContext({ drive: google.drive, staging });
+    const run = () => transfer({ kind: "transit", id }, { kind: "drive-folder", parentId }, ctx, { name: "2026-12-26 scan.pdf" });
+    return { run, id, objects, google, bucket, staging };
   }
 
   it("uploads it, then removes the staged copy once Drive has the same bytes", async () => {
-    const { run, objects, drive } = await file(ABC_MD5);
-    expect(await run).toMatchObject({ mode: "moved", ref: "drive:FAKEfiled01" });
-    expect(drive.calls[0]!.body).toEqual({ name: "2026-12-26 scan.pdf", mimeType: PDF, parents: ["FAKEpara01"] });
-    expect(text(drive.calls[1]!.bytes!)).toBe("abc");
+    const { run, objects, google } = await file();
+    expect(await run()).toMatchObject({ mode: "moved", ref: "drive:FAKE-new" });
+    expect(google.calls[0]!.args).toMatchObject({ title: "2026-12-26 scan.pdf", parentId: "FAKEpara01", base64Content: btoa("abc") });
     expect(objects.size).toBe(0);
   });
 
-  it("keeps the staged copy and fails when Drive's bytes differ", async () => {
-    const { run, objects } = await file("0".repeat(32));
-    await expect(run).rejects.toThrow(/different content.*still staged/);
-    expect(objects.size).toBe(1);
-  });
-
-  it("keeps the staged copy when Drive reports no checksum", async () => {
-    const { run, objects } = await file(undefined);
-    expect(await run).toMatchObject({ mode: "streamed", ref: "drive:FAKEfiled01" });
-    expect(objects.size).toBe(1);
-  });
-
   it("still reports the filing when only the clean-up fails", async () => {
-    const { run, bucket } = await file(ABC_MD5);
+    const { run, bucket } = await file();
     bucket.delete = async () => {
       throw new Error("R2 is down");
     };
-    expect(await run).toMatchObject({ mode: "streamed", ref: "drive:FAKEfiled01" });
+    expect(await run()).toMatchObject({ mode: "streamed", ref: "drive:FAKE-new" });
   });
 
   it("copies within staging without ending the first copy, and keeps its origin", async () => {
-    const { run, id, objects, staging } = await file(ABC_MD5, "_Transit");
-    const { ref, mode } = await run;
+    const { run, id, objects, staging } = await file({}, "_Transit");
+    const { ref, mode } = await run();
     expect(mode).toBe("streamed");
     expect(objects.size).toBe(2);
     const copy = ref!.slice("transit:".length);
     expect(copy).not.toBe(id);
-    expect((await staging.stat(copy)).origin).toBe("google:first@example.test");
+    expect((await staging.stat(copy)).origin).toBe("google-mcp:first@example.test");
   });
 
   it("leaves the staged copy alone when it goes anywhere but Drive", async () => {
@@ -174,24 +153,21 @@ describe("filing a staged file into Drive", () => {
 });
 
 describe("staging a file", () => {
-  const drive = () =>
-    fakeGoogle((c: GCall) =>
-      c.op === "getStream" ? bytes("abc") : { id: "FAKEfile01", name: "scan.pdf", mimeType: PDF, size: "3", parents: [] },
-    );
+  const google = (size?: number) => driveServer([{ id: "FAKEfile01", title: "scan.pdf", mimeType: PDF, content: "abc", ...(size && { size }) }]);
   const from = { kind: "drive" as const, fileId: "FAKEfile01" };
   const to = { kind: "drive-folder" as const, parentId: "_Transit" };
 
   it("records the account it came from", async () => {
     const { staging } = area();
-    const ctx = fakeContext({ drive: drive().client, staging, origin: async (service, account) => `google:${service}/${account ?? "default"}` });
+    const ctx = fakeContext({ drive: google().drive, staging, origin: async (service, account) => `google-mcp:${service}/${account ?? "default"}` });
     const { ref } = await transfer(from, to, ctx);
-    expect((await staging.stat(ref!.slice(8))).origin).toBe("google:drive/default");
+    expect((await staging.stat(ref!.slice(8))).origin).toBe("google-mcp:drive/default");
   });
 
   it("keeps nothing when that account cannot be named", async () => {
     const { staging, objects } = area();
     const ctx = fakeContext({
-      drive: drive().client,
+      drive: google().drive,
       staging,
       origin: async () => {
         throw new FileError(404, "no such account");
@@ -202,24 +178,24 @@ describe("staging a file", () => {
   });
 
   it("refuses a file over the staging cap before downloading it", async () => {
-    const big = fakeGoogle(() => ({ id: "FAKEbig", name: "big.zip", mimeType: "application/zip", size: String(FILE_CAPS.transit + 1), parents: [] }));
-    await expect(transfer(from, to, fakeContext({ drive: big.client }))).rejects.toMatchObject({ status: 413 });
-    expect(big.calls.some((c) => c.op === "getStream")).toBe(false);
+    const big = google(FILE_CAPS.transit + 1);
+    await expect(transfer(from, to, fakeContext({ drive: big.drive }))).rejects.toMatchObject({ status: 413 });
+    expect(big.names()).toEqual(["get_file_metadata"]);
   });
 
   it("refuses an account on _Transit, even from a tool that skips the ref parser", async () => {
-    await expect(transfer(from, { ...to, account: "x@example.test" }, fakeContext({ drive: drive().client }))).rejects.toMatchObject({ status: 400 });
+    await expect(transfer(from, { ...to, account: "x@example.test" }, fakeContext({ drive: google().drive }))).rejects.toMatchObject({ status: 400 });
   });
 });
 
 describe("unlinking an account on /manage", () => {
   async function unlink(break_ = false) {
     const store = fakeVault();
-    store.putAccount("google", "gone@example.test", "undecryptable", []);
-    store.putAccount("google", "kept@example.test", "undecryptable", []);
+    store.putAccount("google-mcp", "gone@example.test", "undecryptable", []);
+    store.putAccount("google-mcp", "kept@example.test", "undecryptable", []);
     const { staging, bucket, objects } = area();
-    await staging.put(newStagedId(), abc, bytes("abc"), accountOrigin("google", "gone@example.test"));
-    await staging.put(newStagedId(), abc, bytes("abc"), accountOrigin("google", "kept@example.test"));
+    await staging.put(newStagedId(), abc, bytes("abc"), accountOrigin("google-mcp", "gone@example.test"));
+    await staging.put(newStagedId(), abc, bytes("abc"), accountOrigin("google-mcp", "kept@example.test"));
     if (break_) {
       bucket.list = async () => {
         throw new Error("R2 is down");
@@ -239,7 +215,7 @@ describe("unlinking an account on /manage", () => {
       new Request(url, {
         method: "POST",
         headers: { cookie: `gateway_session=${session}` },
-        body: new URLSearchParams({ action: "unlink", service: "google", label: "gone@example.test" }),
+        body: new URLSearchParams({ action: "unlink", service: "google-mcp", label: "gone@example.test" }),
       }),
       env,
       url,
@@ -252,7 +228,7 @@ describe("unlinking an account on /manage", () => {
     const { response, objects, labels } = await unlink();
     expect(response.status).toBe(303);
     expect(labels).toEqual(["kept@example.test"]);
-    expect([...objects.values()].map((o) => decodeURIComponent(o.customMetadata.origin!))).toEqual(["google:kept@example.test"]);
+    expect([...objects.values()].map((o) => decodeURIComponent(o.customMetadata.origin!))).toEqual(["google-mcp:kept@example.test"]);
   });
 
   it("still unlinks, and says so, when the staged files cannot be reached", async () => {

@@ -15,7 +15,16 @@
 // call. Only answer() replies to a prompt, and only the approvals page calls it.
 
 import { boundFetch, type Fetcher } from "@toolbox/mcp-shared";
-import type { GoogleTokenProvider } from "./googleapi";
+
+/**
+ * What the client draws access tokens from: tokencache.ts VaultTokenSource,
+ * inside the gateway. `invalidate` is optional: given the token Google just
+ * refused with a 401, it returns a fresh one.
+ */
+export interface GoogleTokenProvider {
+  token(): Promise<string>;
+  invalidate?(failed: string): Promise<string>;
+}
 
 const PROTOCOL_VERSION = "2026-07-28";
 const TIMEOUT_MS = 30_000;

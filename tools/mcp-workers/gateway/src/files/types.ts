@@ -19,7 +19,6 @@
 // beside this file and build on the shapes below.
 
 import { WHATSAPP_SEND_BYTE_CAP } from "@toolbox/mcp-shared";
-import { GMAIL_MESSAGE_BYTE_CAP, TOTAL_ATTACHMENT_BYTE_CAP } from "../mime";
 
 export { WHATSAPP_SEND_BYTE_CAP };
 
@@ -31,12 +30,8 @@ const MB = 1024 * 1024;
  * stat) so a refusal comes before the download, not after.
  */
 export const FILE_CAPS = {
-  /** Gmail attachments arrive as one base64url JSON field; Worker memory is the bound. */
+  /** Email Routing takes a mail of 25 MB, encoding included, so nothing larger can arrive (mailfetch.ts). */
   gmailAttachmentRead: 25 * MB,
-  /** Gmail refuses a message over 25 MB, counted after base64 expansion. */
-  gmailMessage: GMAIL_MESSAGE_BYTE_CAP,
-  /** Source bytes that fit under gmailMessage once base64 has added its third. */
-  gmailDraftAttachments: TOTAL_ATTACHMENT_BYTE_CAP,
   /** The bridge refuses larger outgoing files. */
   whatsappSend: WHATSAPP_SEND_BYTE_CAP,
   /**
@@ -56,7 +51,8 @@ export const FILE_CAPS = {
    */
   driveExport: 10 * MB,
   /**
-   * A Drive file through Google's MCP server, either way. It is base64 inside
+   * A Drive file through Google's MCP server, either way, and all that is
+   * attached to a draft in one call. It is base64 inside
    * one JSON message, which the server may repeat as text, so Worker memory is
    * the bound. Google documents no limit of its own; raise this once a larger
    * file has been seen to go through.
@@ -127,7 +123,7 @@ export interface OpenedFile {
 export interface Source {
   readonly ref: SourceRef;
   /**
-   * Set when the bytes already live in Drive, so a Drive sink can copy or move
+   * Set when the bytes already live in Drive, so a Drive sink can copy it
    * server-side instead of streaming them through the Worker.
    */
   readonly driveFileId?: string;
@@ -176,11 +172,10 @@ export interface Sink {
   precheck?(meta: FileMeta): Promise<void>;
   put(meta: FileMeta, body: SinkBody, source?: Source): Promise<SinkResult>;
   /**
-   * Server-side path for a Source with driveFileId: copy it (or, out of the
-   * old Drive `_Transit` folder, move it, keeping the file id). Only Drive
-   * sinks implement it; the transfer falls back to open() + put() otherwise.
+   * Server-side copy for a Source with driveFileId. Only Drive sinks implement
+   * it; the transfer falls back to open() + put() otherwise.
    */
-  fromDrive?(fileId: string, account: string | undefined, meta: FileMeta, inTransit: boolean): Promise<SinkResult>;
+  fromDrive?(fileId: string, meta: FileMeta): Promise<SinkResult>;
 }
 
 /**

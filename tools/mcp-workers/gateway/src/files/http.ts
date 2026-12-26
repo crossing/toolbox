@@ -34,11 +34,9 @@
 import type { Fetcher } from "@toolbox/mcp-shared";
 import { vaultFor, type Env } from "../env";
 import { emailAllowed } from "../google";
-import { DriveMcp, DriveNotFoundError, type DriveClient } from "../drivemcp";
-import { GoogleApiError, GoogleClient } from "../googleapi";
+import { DriveMcp, DriveNotFoundError } from "../drivemcp";
 import { GoogleMcpClient, GoogleMcpError } from "../googlemcp";
-import { resolveGoogleAccount, type AccountResolver } from "../googleroute";
-import { SERVICES } from "../registry";
+import { GOOGLE_MCP_ACCOUNT_SERVICE, SERVICES } from "../registry";
 import { vaultTokenSource } from "../tokencache";
 import { NoLinkedAccountError, ServiceDisabledError } from "../toolutil";
 import { formatRef, parseSourceRef } from "./refs";
@@ -56,7 +54,6 @@ import { FILE_CAPS, FileError } from "./types";
 
 export const FILES_PREFIX = "/files/";
 const HEALTHCHECK = "healthcheck";
-const DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
 /** What a Docs-native file downloads as when the target names no format. */
 const DEFAULT_EXPORT_MIME = "application/pdf";
 const NOT_IN_DRIVE = "file not found in Drive (deleted, or not visible to the linked account)";
@@ -171,15 +168,19 @@ export function grantStoreFor(env: Env): FileGrantStore {
  * Drive as `email`, outside any MCP session: the same checks ctx.driveClient
  * makes in index.ts, with a token source of its own for this one request (the
  * access token itself comes from the vault's cache). Nobody is there to approve
- * a held call, so over MCP the client declares that it cannot ask.
+ * a held call, so the client declares that it cannot ask.
  */
-export async function driveClientForUser(env: Env, email: string, account?: string, fetcher?: Fetcher): Promise<DriveClient> {
+export async function driveClientForUser(env: Env, email: string, account?: string, fetcher?: Fetcher): Promise<DriveMcp> {
   const vault = vaultFor(env, email);
   const def = SERVICES.find((svc) => svc.id === "drive");
   if (!(await vault.isServiceEnabled("drive", def?.defaultEnabled ?? false))) throw new ServiceDisabledError("drive");
-  const { via, accountService, label } = await resolveGoogleAccount(vault, "drive", account);
-  const source = vaultTokenSource(vault, accountService, label);
-  return via === "mcp" ? new DriveMcp(new GoogleMcpClient(source, fetcher)) : new GoogleClient(source, fetcher);
+  const label = await pinDriveAccount(vault, account ?? null);
+  return new DriveMcp(new GoogleMcpClient(vaultTokenSource(vault, GOOGLE_MCP_ACCOUNT_SERVICE, label), fetcher));
+}
+
+/** The slice of the user's vault that says which linked account a service uses. */
+export interface AccountLookup {
+  getAccountForService(accountService: string, service: string, label?: string): Promise<{ label: string } | null> | { label: string } | null;
 }
 
 /**
@@ -188,8 +189,10 @@ export async function driveClientForUser(env: Env, email: string, account?: stri
  * resolved now, at issue time: the default can change on /manage before the
  * URL is redeemed, and the grant must name the account the tool used.
  */
-export async function pinDriveAccount(vault: AccountResolver, account: string | null): Promise<string> {
-  return (await resolveGoogleAccount(vault, "drive", account ?? undefined)).label;
+export async function pinDriveAccount(vault: AccountLookup, account: string | null): Promise<string> {
+  const linked = await vault.getAccountForService(GOOGLE_MCP_ACCOUNT_SERVICE, "drive", account ?? undefined);
+  if (!linked) throw new NoLinkedAccountError("drive", account ?? undefined);
+  return linked.label;
 }
 
 // ---- the route ----------------------------------------------------------------
@@ -231,7 +234,6 @@ async function handleGet(env: Env, grant: FileUrlGrant, deps: FilesDeps, headOnl
   const meta: DriveFileMeta = await getDriveFileMeta(client, fileId).catch((err: unknown) => {
     // Its advice is for whoever writes refs, not whoever holds a URL.
     if (err instanceof FileError && err.status === 404) throw new FileError(404, NOT_IN_DRIVE);
-    if (err instanceof FileError && err.status === 403) throw new FileError(502, "Drive refused the request (status 403)");
     throw err;
   });
   const native = meta.mimeType.startsWith("application/vnd.google-apps.");
@@ -244,9 +246,7 @@ async function handleGet(env: Env, grant: FileUrlGrant, deps: FilesDeps, headOnl
     const mime = exportMime ?? DEFAULT_EXPORT_MIME;
     headers["content-type"] = mime;
     if (headOnly) return new Response(null, { status: 200, headers });
-    if (client instanceof DriveMcp) return new Response(await client.download(fileId, { name, exportMime: mime }), { status: 200, headers });
-    const body = await client.getStream(`${DRIVE_FILES}/${encodeURIComponent(fileId)}/export`, { mimeType: mime });
-    return new Response(body, { status: 200, headers });
+    return new Response(await client.download(fileId, { name, exportMime: mime }), { status: 200, headers });
   }
 
   const size = meta.size ?? 0;
@@ -256,12 +256,7 @@ async function handleGet(env: Env, grant: FileUrlGrant, deps: FilesDeps, headOnl
   headers["content-type"] = meta.mimeType || "application/octet-stream";
   headers["content-length"] = String(size);
   if (headOnly) return new Response(null, { status: 200, headers });
-  if (client instanceof DriveMcp) return new Response(await client.download(fileId, { name, size }), { status: 200, headers });
-  const body = await client.getStream(`${DRIVE_FILES}/${encodeURIComponent(fileId)}`, {
-    alt: "media",
-    supportsAllDrives: true,
-  });
-  return new Response(body, { status: 200, headers });
+  return new Response(await client.download(fileId, { name, size }), { status: 200, headers });
 }
 
 async function handlePut(
@@ -306,11 +301,6 @@ async function handlePut(
 function errorResponse(err: unknown): Response {
   if (err instanceof FileError) return fail(err.status, err.message);
   if (err instanceof ServiceDisabledError || err instanceof NoLinkedAccountError) return fail(403, err.message);
-  if (err instanceof GoogleApiError) {
-    // Status only: Google's messages can quote request URLs.
-    if (err.status === 404) return fail(404, NOT_IN_DRIVE);
-    return fail(502, `Drive refused the request (status ${err.status})`);
-  }
   if (err instanceof DriveNotFoundError) return fail(404, NOT_IN_DRIVE);
   if (err instanceof GoogleMcpError) return fail(502, "Drive refused the request");
   return fail(500, "file transfer failed");

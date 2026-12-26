@@ -26,13 +26,10 @@ import {
   fetchUserEmail,
   GOOGLE_MCP_READ_SCOPES,
   GOOGLE_MCP_WRITE_SCOPES,
-  GOOGLE_READ_SCOPES,
-  GOOGLE_WRITE_SCOPES,
   revokeToken,
   scopesAllowWrite,
   UpstreamError,
 } from "./google";
-import { isRouted, mcpLinkCovers, ROUTED_SERVICES, routeKey } from "./googleroute";
 import {
   buildFreeagentAuthorizeRedirect,
   exchangeFreeagentCode,
@@ -81,29 +78,10 @@ interface LoginState {
   exp: number;
 }
 
-/** The two Google clients an account can be linked through: REST, or Google's MCP servers. */
-type GoogleLinkClient = "rest" | "mcp";
-
-interface GoogleLinkConfig {
-  accountService: string;
-  clientId: string;
-  clientSecret: string;
-  scopes: string[];
-}
-
-/** Null when that client's secrets are not on this gateway. */
-function googleLinkConfig(env: Env, client: GoogleLinkClient, write: boolean): GoogleLinkConfig | null {
-  if (client !== "mcp") {
-    return {
-      accountService: GOOGLE_ACCOUNT_SERVICE,
-      clientId: env.GWS_CLIENT_ID,
-      clientSecret: env.GWS_CLIENT_SECRET,
-      scopes: write ? GOOGLE_WRITE_SCOPES : GOOGLE_READ_SCOPES,
-    };
-  }
+/** The client accounts are linked through; null when its secrets are not on this gateway. */
+function googleLinkConfig(env: Env, write: boolean): { clientId: string; clientSecret: string; scopes: string[] } | null {
   if (!env.GOOGLE_MCP_CLIENT_ID || !env.GOOGLE_MCP_CLIENT_SECRET) return null;
   return {
-    accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
     clientId: env.GOOGLE_MCP_CLIENT_ID,
     clientSecret: env.GOOGLE_MCP_CLIENT_SECRET,
     scopes: write ? GOOGLE_MCP_WRITE_SCOPES : GOOGLE_MCP_READ_SCOPES,
@@ -114,8 +92,6 @@ interface LinkState {
   kind: "link";
   owner: string; // the manage session's email — whose vault gets the account
   write: boolean;
-  /** Which client the grant is for. Signed, so the callback cannot be steered to the other one. */
-  client: GoogleLinkClient;
   nonce: string;
   exp: number;
 }
@@ -188,17 +164,8 @@ function renderAuditRows(audit: AuditEntry[]): string {
     .join("\n");
 }
 
-/** The route settings that say "mcp", by key. */
-async function switchedRoutes(vault: { getSetting(key: string): Promise<string | null> }, accounts: AccountInfo[]): Promise<Set<string>> {
-  const keys = accounts
-    .filter((acct) => acct.service === GOOGLE_ACCOUNT_SERVICE)
-    .flatMap((acct) => Object.keys(ROUTED_SERVICES).map((service) => routeKey(service, acct.label)));
-  const values = await Promise.all(keys.map((key) => vault.getSetting(key)));
-  return new Set(keys.filter((_, i) => values[i] === "mcp"));
-}
-
 // Which linked account a service resolves to, as a control. Gmail and Drive
-// share the "google" namespace, so this is the difference between "my mail
+// share the "google-mcp" namespace, so this is the difference between "my mail
 // account" and "my Drive account" without linking anything twice.
 function renderAccountPicker(
   svc: { id: string; accountService?: string },
@@ -207,10 +174,7 @@ function renderAccountPicker(
 ): string {
   if (!svc.accountService) return `<span class="muted">—</span>`;
   const candidates = accounts.filter((acct) => acct.service === svc.accountService);
-  if (candidates.length === 0) {
-    const overMcp = isRouted(svc.id) && accounts.some((acct) => acct.service === GOOGLE_MCP_ACCOUNT_SERVICE);
-    return `<span class="muted">${overMcp ? "through Google&#39;s MCP server" : "not linked"}</span>`;
-  }
+  if (candidates.length === 0) return `<span class="muted">not linked</span>`;
   const fallback = candidates.find((acct) => acct.isDefault)?.label ?? candidates[0]!.label;
   const pinned = serviceAccounts[svc.id] ?? "";
   // Access level rides along in the label: pinning a service to a read-only
@@ -233,38 +197,11 @@ function renderAccountPicker(
   </form>`;
 }
 
-/**
- * For a service that can be reached over REST or Google's MCP server: which way
- * each account goes, and the button to change it. Only accounts linked through
- * both clients have a choice.
- */
-function renderRoutes(svc: { id: string }, accounts: AccountInfo[], switched: Set<string>): string {
-  if (!isRouted(svc.id)) return "";
-  const linked = (service: string) => accounts.filter((acct) => acct.service === service);
-  return linked(GOOGLE_ACCOUNT_SERVICE)
-    .map((acct) => {
-      const via = switched.has(routeKey(svc.id, acct.label)) ? "mcp" : "rest";
-      const mcp = linked(GOOGLE_MCP_ACCOUNT_SERVICE).find((other) => other.label === acct.label);
-      if (via === "rest" && !mcp) return "";
-      const state = `<span class="muted">${escapeHtml(acct.label)}: ${via === "mcp" ? "Google&#39;s MCP server" : "REST"}</span>`;
-      if (via === "rest" && !mcpLinkCovers(svc.id, mcp!.scopes)) return `<div>${state} <span class="muted">(re-link it for MCP to switch)</span></div>`;
-      return `<form method="post" action="/manage/google-route" class="field">
-    <input type="hidden" name="service" value="${escapeHtml(svc.id)}">
-    <input type="hidden" name="label" value="${escapeHtml(acct.label)}">
-    <input type="hidden" name="via" value="${via === "mcp" ? "rest" : "mcp"}">
-    ${state}
-    <button type="submit">${via === "mcp" ? "Go back to REST" : "Use Google&#39;s MCP server"}</button>
-  </form>`;
-    })
-    .join("");
-}
-
 function renderManagePage(
   email: string,
   services: Record<string, boolean>,
   accounts: AccountInfo[],
   serviceAccounts: Record<string, string>,
-  switched: Set<string>,
   audit: AuditEntry[],
   googleMcpAvailable: boolean,
   waitingApprovals: number,
@@ -278,7 +215,7 @@ function renderManagePage(
         <div class="muted">${escapeHtml(svc.description)}</div>
       </td>
       <td>${enabled ? pill("enabled", "ok") : pill("off")}</td>
-      <td>${renderAccountPicker(svc, accounts, serviceAccounts)}${renderRoutes(svc, accounts, switched)}</td>
+      <td>${renderAccountPicker(svc, accounts, serviceAccounts)}</td>
       <td><form method="post" action="/manage/services">
         <input type="hidden" name="service" value="${escapeHtml(svc.id)}">
         <input type="hidden" name="enabled" value="${enabled ? "0" : "1"}">
@@ -293,7 +230,7 @@ function renderManagePage(
       : accounts
           .map(
             (acct) => `<tr>
-      <td>${escapeHtml(acct.service)}</td>
+      <td>${escapeHtml(acct.service)}${acct.service === GOOGLE_ACCOUNT_SERVICE ? ` <span class="muted">(no longer used; unlink it)</span>` : ""}</td>
       <td class="mono">${escapeHtml(acct.label)}${acct.isDefault ? ` ${pill("default")}` : ""}</td>
       <td>${
         // Google links carry granted scopes; FreeAgent grants are always
@@ -342,8 +279,8 @@ function renderManagePage(
   shows up the next time the client reads the tool list</strong>: the gateway builds the list
   fresh on every request, but a client keeps the one it read, so a service switched on now
   appears in a new conversation or after the connector's tools are refreshed. <strong>Account</strong> is which linked
-  account the service resolves to when a tool is called without one — Gmail and Drive share a
-  single Google link but need not share an account.</p>
+  account the service resolves to when a tool is called without one — Gmail, Drive and
+  Calendar share a single Google link but need not share an account.</p>
   <div class="scroll"><table>
     <thead><tr><th>Service</th><th>Status</th><th>Account</th><th></th></tr></thead>
     <tbody>${serviceRows}</tbody>
@@ -357,26 +294,21 @@ function renderManagePage(
     <tbody>${accountRows}</tbody>
   </table></div>
   <div class="actions">
-    <form method="post" action="/manage/link" class="field">
-      <label class="check"><input type="checkbox" name="write" value="1"> write scopes</label>
-      <button type="submit" class="primary">Link a Google account</button>
-    </form>
     ${
       googleMcpAvailable
         ? `<form method="post" action="/manage/link" class="field">
-      <input type="hidden" name="client" value="mcp">
       <label class="check"><input type="checkbox" name="write" value="1"> write scopes</label>
-      <button type="submit">Link for Google's MCP servers</button>
+      <button type="submit" class="primary">Link a Google account</button>
     </form>`
-        : ""
+        : `<span class="muted">Google accounts cannot be linked: the Google MCP client is not configured.</span>`
     }
     <form method="post" action="/manage/link-freeagent">
       <button type="submit">Link FreeAgent</button>
     </form>
   </div>
   <p class="hint" style="margin-bottom:0">Google's consent screen decides the account, and it must be
-  on the gateway's allowlist; write scopes cover drafts, labels, filters and Drive edits. Calendar goes
-  through Google's MCP servers, as does Drive for an account you switch, and that is a separate link (<span class="mono">google-mcp</span>), even for the same account. FreeAgent
+  on the gateway's allowlist; write scopes cover drafts, labels, filters, events and Drive
+  edits. Everything goes through Google's MCP servers. FreeAgent
   admits only the configured company. Relinking replaces a stored grant — that is how you change
   access level. WhatsApp is not an OAuth account: it is <a href="/manage/whatsapp">paired</a>
   instead.</p>
@@ -476,15 +408,13 @@ export async function handleManageCallback(
 async function handleLinkStart(request: Request, env: Env, url: URL, owner: string): Promise<Response> {
   const form = await request.formData();
   const write = form.get("write") === "1";
-  const client: GoogleLinkClient = form.get("client") === "mcp" ? "mcp" : "rest";
-  const config = googleLinkConfig(env, client, write);
+  const config = googleLinkConfig(env, write);
   if (!config) return messagePage("The Google MCP client is not configured on this gateway.", 503);
   const nonce = randomToken();
   const state = await signToken(env.COOKIE_SECRET, {
     kind: "link",
     owner,
     write,
-    client,
     nonce,
     exp: Date.now() + LOGIN_TTL_MS,
   } satisfies LinkState);
@@ -529,7 +459,7 @@ export async function handleLinkCallback(
   const code = url.searchParams.get("code");
   if (!code) return messagePage("Google returned no code.", 400);
 
-  const config = googleLinkConfig(env, state.client, state.write);
+  const config = googleLinkConfig(env, state.write);
   if (!config) return messagePage("The Google MCP client is not configured on this gateway.", 503);
   let label: string;
   let refreshToken: string;
@@ -562,7 +492,7 @@ export async function handleLinkCallback(
   // cache with it so the first tool call needs no refresh.
   const issuedAt = Date.now();
   const ciphertext = await encryptJson(key, { refreshToken, ...linked, issuedAt } satisfies VaultBlob);
-  await vaultFor(env, owner).putAccount(config.accountService, label, ciphertext, scopes);
+  await vaultFor(env, owner).putAccount(GOOGLE_MCP_ACCOUNT_SERVICE, label, ciphertext, scopes);
   return new Response(null, {
     status: 302,
     headers: { location: "/manage", "set-cookie": clearCookie(NONCE_COOKIE) },
@@ -693,9 +623,8 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
         config.services,
         config.accounts,
         config.serviceAccounts,
-        await switchedRoutes(vault, config.accounts),
         audit,
-        googleLinkConfig(env, "mcp", false) !== null,
+        googleLinkConfig(env, false) !== null,
         await vault.countWaitingApprovals(Date.now()),
       ),
       { who: whoBar(email) },
@@ -712,24 +641,6 @@ export async function handleManage(request: Request, env: Env, url: URL): Promis
       return new Response("unknown service", { status: 400 });
     }
     await vaultFor(env, email).setServiceAccount(service, def.accountService, label);
-    return new Response(null, { status: 303, headers: { location: "/manage" } });
-  }
-
-  if (url.pathname === "/manage/google-route" && request.method === "POST") {
-    if (!email) return new Response("not signed in", { status: 401 });
-    const form = await request.formData();
-    const [service, label, via] = [form.get("service"), form.get("label"), form.get("via")];
-    if (typeof service !== "string" || !isRouted(service) || typeof label !== "string" || (via !== "rest" && via !== "mcp")) {
-      return new Response("unknown service", { status: 400 });
-    }
-    const vault = vaultFor(env, email);
-    if (via === "mcp") {
-      const link = (await vault.listAccounts()).find((acct) => acct.service === GOOGLE_MCP_ACCOUNT_SERVICE && acct.label === label);
-      if (!link || !mcpLinkCovers(service, link.scopes)) {
-        return new Response("link this account for Google's MCP servers first", { status: 400 });
-      }
-    }
-    await vault.setSetting(routeKey(service, label), via === "mcp" ? "mcp" : "");
     return new Response(null, { status: 303, headers: { location: "/manage" } });
   }
 

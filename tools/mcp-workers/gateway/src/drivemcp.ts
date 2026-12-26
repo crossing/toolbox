@@ -1,7 +1,7 @@
-// Drive through Google's MCP server, answering in the shapes the REST API
-// gives, so the tools and the file layer read the same either way.
+// Drive through Google's MCP server, answering in the shapes of Drive's REST
+// API, which is what the tools have always returned.
 //
-// What the server cannot do, compared with REST:
+// What the server cannot do, compared with that API:
 //   - stream: a file travels as base64 inside one JSON message, so its size is
 //     capped (FILE_CAPS.googleMcp);
 //   - report a checksum: an upload is checked by reading it back;
@@ -10,19 +10,17 @@
 //   - sort by anything but modified or viewed time.
 
 import { FileError, enforceCap } from "./files/types";
-import type { GoogleClient } from "./googleapi";
 import { GoogleApprovalRequiredError, ApprovalPendingError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import { base64UrlToBytes, bytesToBase64 } from "./mime";
 
-export type DriveClient = GoogleClient | DriveMcp;
-export type GetDriveClient = (account?: string) => Promise<DriveClient>;
+export type GetDriveClient = (account?: string) => Promise<DriveMcp>;
 
 const GOOGLE_APPS = "application/vnd.google-apps.";
 export const FOLDER_MIME = `${GOOGLE_APPS}folder`;
 
 type Json = Record<string, unknown>;
 
-/** A file as the REST tools have always described it. */
+/** A file as the tools have always described it. */
 export interface DriveFileJson {
   id: string;
   name: string;
@@ -108,7 +106,7 @@ export class DriveMcp {
 
   async search(opts: { query?: string; pageSize: number; orderBy: string }): Promise<{ files: DriveFileJson[] }> {
     if (!ORDERS.test(opts.orderBy.trim())) {
-      throw new FileError(400, `cannot order by "${opts.orderBy}": this account is reached through Google's MCP server, which sorts by modifiedTime or viewedByMeTime (asc or desc) only`);
+      throw new FileError(400, `cannot order by "${opts.orderBy}": Google's MCP server sorts by modifiedTime or viewedByMeTime (asc or desc) only`);
     }
     const reply = (await this.call("search_files", {
       ...(opts.query && { query: translateDriveQuery(opts.query) }),

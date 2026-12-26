@@ -32,7 +32,6 @@ export function fileContextFor(ctx: GatewayToolContext): FileContext {
     freeagent: () => ctx.freeagentClient(),
     staging: () => ctx.staging(),
     origin: (service, account) => ctx.accountOrigin(service, account),
-    vault: ctx.transitCache,
   };
 }
 
@@ -47,7 +46,7 @@ const SINK_REFS =
 
 const MB = 1024 * 1024;
 const capsLine =
-  `Caps: Gmail draft ${Math.round(FILE_CAPS.gmailDraftAttachments / MB)} MB, WhatsApp send ${Math.round(FILE_CAPS.whatsappSend / MB)} MB, ` +
+  `Caps: Drive folder and Gmail draft ${Math.round(FILE_CAPS.googleMcp / MB)} MB, WhatsApp send ${Math.round(FILE_CAPS.whatsappSend / MB)} MB, ` +
   `FreeAgent ${Math.round(FILE_CAPS.freeagentAttachment / MB)} MB, _Transit ${Math.round(FILE_CAPS.transit / MB)} MB, Gmail attachment read ${Math.round(FILE_CAPS.gmailAttachmentRead / MB)} MB; ` +
   "Drive targets are streamed, except for an account reached through Google's MCP server, which takes files up to 10 MB. A file over a cap is refused before any bytes move.";
 

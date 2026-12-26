@@ -115,4 +115,55 @@ describe("VaultStore schema", () => {
     const tables = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_url_claims'").toArray();
     expect(tables).toEqual([]);
   });
+
+  describe("moving Gmail and Drive off the REST links", () => {
+    /** A vault as the previous version left it, then opened by this one. */
+    const upgrade = (before: (vault: VaultStore) => void) => {
+      const sql = makeFakeSql();
+      const old = new VaultStore(sql);
+      for (const label of [WORK, HOME]) {
+        old.putAccount("google", label, "sealed", []);
+        old.putAccount("google-mcp", label, "sealed", []);
+      }
+      old.setDefaultAccount("google-mcp", HOME);
+      sql.exec("DELETE FROM settings WHERE key = 'google.mcp-only'");
+      before(old);
+      return { sql, vault: new VaultStore(sql) };
+    };
+    const label = (vault: VaultStore, service: string) => vault.getAccountForService("google-mcp", service)?.label;
+
+    it("keeps each service on the account it used, pinned or by default", () => {
+      const { vault } = upgrade((old) => {
+        old.setDefaultAccount("google", WORK);
+        old.setServiceAccount("drive", "google", HOME);
+        old.setServiceAccount("calendar", "google-mcp", WORK);
+      });
+      expect([label(vault, "gmail"), label(vault, "drive"), label(vault, "calendar")]).toEqual([WORK, HOME, WORK]);
+    });
+
+    it("clears the settings only REST used, and no others", () => {
+      const { vault } = upgrade((old) => {
+        old.setSetting(`google.route:drive:${WORK}`, "mcp");
+        old.setSetting("files.transit:", "FAKEfolder");
+        old.setSetting("other", "kept");
+      });
+      expect([vault.getSetting(`google.route:drive:${WORK}`), vault.getSetting("files.transit:"), vault.getSetting("other")]).toEqual([null, null, "kept"]);
+    });
+
+    it("runs once, so a later choice stands", () => {
+      const { sql, vault } = upgrade((old) => old.setDefaultAccount("google", WORK));
+      vault.setServiceAccount("gmail", "google-mcp", HOME);
+      vault.setServiceAccount("drive", "google-mcp", "");
+      const again = new VaultStore(sql);
+      expect([label(again, "gmail"), label(again, "drive")]).toEqual([HOME, HOME]);
+    });
+
+    it("falls back to the default MCP link when that account has none", () => {
+      const { vault } = upgrade((old) => {
+        old.setDefaultAccount("google", WORK);
+        old.deleteAccount("google-mcp", WORK);
+      });
+      expect(label(vault, "gmail")).toBe(HOME);
+    });
+  });
 });

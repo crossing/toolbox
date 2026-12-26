@@ -4,12 +4,9 @@
 // that, every tool call re-resolves its client through the vault, so a
 // service toggled off mid-conversation fails closed on the next call.
 //
-// Accounts: gmail and drive are separate catalog toggles but share one
-// linked-account namespace ("google") — a single Google link covers both,
-// because one upstream grant carries both services' scopes. Services on
-// Google's MCP servers use "google-mcp" instead: the same person's account,
-// but a grant to a different OAuth client, so it is linked separately. Gmail
-// and Drive can go either way, account by account (googleroute.ts).
+// Accounts: gmail, drive and calendar are separate catalog toggles but share
+// one linked-account namespace ("google-mcp"), because one grant carries all
+// their scopes. Each can be pinned to a different account.
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -17,17 +14,15 @@ import { FREEAGENT_ACCOUNT_SERVICE, GOOGLE_ACCOUNT_SERVICE, GOOGLE_MCP_ACCOUNT_S
 import { registerApprovalTools, type Approvals } from "./approvals";
 import { registerCalendarReadTools, registerCalendarWriteTools } from "./calendar";
 import { registerDriveReadTools, registerDriveWriteTools } from "./drive";
-import type { DriveClient } from "./drivemcp";
+import type { DriveMcp } from "./drivemcp";
 import type { FileUrlMethod } from "./files/signed";
 import { registerFileReadTools, registerFileWriteTools } from "./files/tools";
 import type { StagingArea } from "./files/staging";
-import type { TransitCache } from "./files/transit";
 import { registerFreeagentReadTools, registerFreeagentWriteTools } from "./freeagent";
 import type { FreeAgentClient } from "./freeagentapi";
-import type { GmailClient } from "./gmailmcp";
+import type { GmailMcp } from "./gmailmcp";
 import { registerGmailReadTools, registerGmailWriteTools } from "./gmail";
 import { registerRelayTools } from "./relay";
-import type { GoogleClient } from "./googleapi";
 import type { GoogleMcpClient } from "./googlemcp";
 import { registerSmsReadTools, registerSmsWriteTools } from "./sms";
 import type { SmsInboxApi } from "./smsstore";
@@ -39,7 +34,11 @@ import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 
 export { FREEAGENT_ACCOUNT_SERVICE, GOOGLE_ACCOUNT_SERVICE, GOOGLE_MCP_ACCOUNT_SERVICE };
 
-/** Accounts that carry Google scopes and a revocable Google grant, whichever client holds it. */
+/**
+ * Accounts that carry Google scopes and a revocable Google grant. "google" is
+ * the retired REST client's: nothing uses such a link, but it can still be
+ * unlinked, which revokes it.
+ */
 export function isGoogleAccount(service: string): boolean {
   return service === GOOGLE_ACCOUNT_SERVICE || service === GOOGLE_MCP_ACCOUNT_SERVICE;
 }
@@ -50,11 +49,9 @@ export function isGoogleAccount(service: string): boolean {
 export interface GatewayToolContext {
   email: string;
   canWrite: boolean;
-  googleClient(service: string, account?: string): Promise<GoogleClient>;
   googleMcpClient(service: string, account?: string): Promise<GoogleMcpClient>;
-  /** Gmail and Drive over whichever way the account is reached (googleroute.ts). */
-  gmailClient(account?: string): Promise<GmailClient>;
-  driveClient(account?: string): Promise<DriveClient>;
+  gmailClient(account?: string): Promise<GmailMcp>;
+  driveClient(account?: string): Promise<DriveMcp>;
   freeagentClient(): Promise<FreeAgentClient>;
   whatsappBridge(): Promise<WhatsAppBridgeApi>;
   smsInbox(): Promise<SmsInboxApi>;
@@ -65,8 +62,6 @@ export interface GatewayToolContext {
   staging(): StagingArea;
   /** The linked account a file service resolves to, as staged files record it. */
   accountOrigin(service: "drive" | "gmail" | "freeagent", account?: string): Promise<string>;
-  /** Where the old Drive `_Transit` folder's id is cached: the user's vault. */
-  transitCache: TransitCache;
   /**
    * Issue an opaque /files/<token> URL as this user (files/signed.ts); 15
    * minutes. `account` null means the user's Drive account; either way the
@@ -162,8 +157,8 @@ export interface ServiceDef {
   defaultEnabled: boolean;
   /**
    * The linked-account namespace this service draws on, when it has one.
-   * Gmail and Drive both name "google" — one link, two services — which is
-   * exactly why each of them can be pinned to a different account.
+   * Gmail, Drive and Calendar all name "google-mcp" — one link, three services —
+   * which is exactly why each of them can be pinned to a different account.
    */
   accountService?: string;
   registerRead(server: McpServer, ctx: GatewayToolContext): void;
@@ -174,9 +169,9 @@ const gmailService: ServiceDef = {
   id: "gmail",
   title: "Gmail",
   description:
-    "Search, read, labels, filters, and drafts that can reply in-thread, be amended or deleted, and carry attachments — including Drive files relayed server-side onto a new or existing draft. No send tool exists; deletes are confirm-gated.",
+    "Search, read, labels, filters, and drafts that can reply in-thread, be amended, and carry attachments — including Drive files relayed server-side. No send tool exists.",
   defaultEnabled: true,
-  accountService: GOOGLE_ACCOUNT_SERVICE,
+  accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
   registerRead(server, ctx) {
     registerGmailReadTools(server, (account) => ctx.gmailClient(account));
   },
@@ -195,9 +190,9 @@ const gmailService: ServiceDef = {
 const driveService: ServiceDef = {
   id: "drive",
   title: "Google Drive",
-  description: "Search, metadata, content reads; create/update files. Deletion is trash-only and confirm-gated.",
+  description: "Search, metadata, content reads; create/update files. Deletion is trash-only, and waits for approval on the approvals page.",
   defaultEnabled: true,
-  accountService: GOOGLE_ACCOUNT_SERVICE,
+  accountService: GOOGLE_MCP_ACCOUNT_SERVICE,
   registerRead(server, ctx) {
     registerDriveReadTools(server, (account) => ctx.driveClient(account));
   },

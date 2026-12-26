@@ -15,7 +15,6 @@ import {
   refreshFreeagent,
 } from "../src/freeagentapi";
 import { GOOGLE_TOKEN_URL, refreshUpstream, UpstreamError } from "../src/google";
-import { GoogleClient } from "../src/googleapi";
 import type { VaultBlob } from "../src/manage";
 import {
   MAX_REFRESH_MARGIN_MS,
@@ -35,8 +34,8 @@ const env: TokenEnv = {
   VAULT_KEY: btoa(String.fromCharCode(...new Uint8Array(32).fill(9))),
   FREEAGENT_CLIENT_ID: "fake-fa-client",
   FREEAGENT_CLIENT_SECRET: "fake-fa-secret",
-  GWS_CLIENT_ID: "fake-g-client",
-  GWS_CLIENT_SECRET: "fake-g-secret",
+  GOOGLE_MCP_CLIENT_ID: "fake-g-client",
+  GOOGLE_MCP_CLIENT_SECRET: "fake-g-secret",
 };
 
 interface Call {
@@ -151,12 +150,12 @@ describe("TokenBroker (the vault side)", () => {
   });
 
   it("persists Google access tokens too, keeping the unrotated refresh token", async () => {
-    await link("google", GMAIL, { refreshToken: "fake-g-rt" });
+    await link("google-mcp", GMAIL, { refreshToken: "fake-g-rt" });
     const net = network(() => tokenJson("fake-g-at"));
     const broker = new TokenBroker(store, env, net.fetcher, now);
-    expect(await broker.accessToken("google", GMAIL)).toMatchObject({ ok: true, accessToken: "fake-g-at" });
+    expect(await broker.accessToken("google-mcp", GMAIL)).toMatchObject({ ok: true, accessToken: "fake-g-at" });
     expect(net.calls[0]!.url).toBe(GOOGLE_TOKEN_URL);
-    expect(await blobOf("google", GMAIL)).toEqual({
+    expect(await blobOf("google-mcp", GMAIL)).toEqual({
       refreshToken: "fake-g-rt",
       accessToken: "fake-g-at",
       expiresAt: T0 + HOUR,
@@ -165,7 +164,7 @@ describe("TokenBroker (the vault side)", () => {
     // A later ask — another session, or the vault after eviction — reuses it.
     const later = new TokenBroker(store, env, net.fetcher, now);
     clock = T0 + 30 * 60_000;
-    expect(await later.accessToken("google", GMAIL)).toMatchObject({ ok: true, accessToken: "fake-g-at" });
+    expect(await later.accessToken("google-mcp", GMAIL)).toMatchObject({ ok: true, accessToken: "fake-g-at" });
     expect(net.tokenCalls()).toHaveLength(1);
   });
 
@@ -347,20 +346,6 @@ describe("VaultTokenSource and the clients (the session side)", () => {
     expect(err.status).toBe(429);
     expect(err.message).toBe("FreeAgent rate limited; retry in 61 s");
     expect(long.calls).toHaveLength(1);
-  });
-
-  it("GoogleClient refreshes through the vault on a 401 and retries once", async () => {
-    store.putAccount("google", GMAIL, await encryptJson(key, { refreshToken: "fake-g-rt", accessToken: "fake-g-old", expiresAt: T0 + HOUR, issuedAt: T0 } satisfies VaultBlob), []);
-    const net = network((call) => {
-      if (call.url === GOOGLE_TOKEN_URL) return tokenJson("fake-g-new");
-      return call.auth === "Bearer fake-g-new" ? Response.json({ id: "x" }) : Response.json({ error: { message: "bad" } }, { status: 401 });
-    });
-    const broker = new TokenBroker(store, env, net.fetcher, now);
-    const source = vaultTokenSource({ accessToken: (s, l, o) => broker.accessToken(s, l, o) }, "google", GMAIL);
-    const google = new GoogleClient(source, net.fetcher);
-    expect(await google.getJson("https://www.googleapis.com/drive/v3/files/x")).toEqual({ id: "x" });
-    expect(net.tokenCalls()).toHaveLength(1);
-    expect((await decryptJson<VaultBlob>(key, store.getAccount("google", GMAIL)!.ciphertext)).accessToken).toBe("fake-g-new");
   });
 });
 

@@ -11,7 +11,8 @@ import { FILE_CAPS } from "../src/files/types";
 import { registerGmailReadTools, registerGmailWriteTools } from "../src/gmail";
 import { GmailMcp, plainAddresses } from "../src/gmailmcp";
 import { ApprovalPendingError, GoogleMcpError } from "../src/googlemcp";
-import { bytes, fakeContext } from "./files-fake";
+import type { DriveMcp } from "../src/drivemcp";
+import { bytes, driveServer, fakeContext } from "./files-fake";
 
 type Args = Record<string, unknown>;
 
@@ -48,11 +49,11 @@ const MESSAGE = {
   attachments: [{ id: "FAKE-a1", filename: "c.pdf", mimeType: "application/pdf", partId: "1" }],
 };
 const DRAFT = { id: "FAKE-d1", messageId: "FAKE-dm1", threadId: "FAKE-t1", viewUrl: "https://mail.example.test/d1" };
-const refuse = (message: string) => () => {
+const refuse = (message: string) => (): never => {
   throw new GoogleMcpError(message);
 };
 
-function server(override: Record<string, (args: Args) => unknown> = {}) {
+function server(override: Record<string, (args: Args) => unknown> = {}, drive?: DriveMcp) {
   const calls: { name: string; args: Args }[] = [];
   const tools: Record<string, (args: Args) => unknown> = {
     get_message: () => MESSAGE,
@@ -76,7 +77,7 @@ function server(override: Record<string, (args: Args) => unknown> = {}) {
   const handlers = new Map<string, Handler>();
   const register = { registerTool: (name: string, _config: unknown, handler: Handler) => handlers.set(name, handler) };
   registerGmailReadTools(register as never, async () => gmail);
-  registerGmailWriteTools(register as never, async () => gmail, refuse("no Drive here") as never);
+  registerGmailWriteTools(register as never, async () => gmail, async () => drive ?? refuse("no Drive here")());
   const call = async (name: string, args: Args) => {
     const result = await handlers.get(name)!(args);
     const text = result.content[0]!.text;
@@ -195,6 +196,41 @@ describe("creating a draft", () => {
   });
 });
 
+describe("attaching Drive files to a new draft", () => {
+  const create = (google: ReturnType<typeof server>, args: Args) =>
+    google.call("gmail_create_draft", { to: "a@example.test", subject: "S", body: "B", ...args });
+
+  it("fetches a stored file as it is and a Google Doc as a PDF", async () => {
+    const drive = driveServer([
+      { id: "FAKE-pdf", title: "a.pdf", mimeType: "application/pdf", content: "%PDF" },
+      { id: "FAKE-doc", title: "Notes", mimeType: "application/vnd.google-apps.document" },
+    ]);
+    const google = server({}, drive.drive);
+    await create(google, { drive_attachments: [{ file_id: "FAKE-pdf" }, { file_id: "FAKE-doc" }] });
+    expect(google.sent("create_draft")[0]!.attachments).toEqual([
+      { filename: "a.pdf", mimeType: "application/pdf", content: btoa("%PDF") },
+      { filename: "Notes.pdf", mimeType: "application/pdf", content: btoa("exported") },
+    ]);
+  });
+
+  const file = { filename: "a.pdf", mime_type: "application/pdf", base64: btoa("%PDF") };
+  it.each([
+    ["base64 that is not", { attachments: [{ ...file, base64: "not base64!" }] }, "base64"],
+    ["an inline file over the inline cap", { attachments: [{ ...file, base64: "A".repeat(8_000_000) }] }, "drive_attachments"],
+    ["more files than it will hold", { attachments: Array(11).fill(file) }, "at most 10"],
+    ["a file Drive does not have", { drive_attachments: [{ file_id: "FAKE-gone" }], drive_account: "b@example.test" }, "b@example.test"],
+    ["a file too big for one message", { drive_attachments: [{ file_id: "FAKE-big" }] }, "cap is"],
+  ])("refuses %s, creating nothing", async (_what, args, says) => {
+    const drive = driveServer([{ id: "FAKE-big", title: "b.zip", mimeType: "application/zip", size: FILE_CAPS.googleMcp + 1 }]);
+    const google = server({}, drive.drive);
+    const { isError, text } = await create(google, args);
+    expect(isError).toBe(true);
+    expect(text).toContain(says);
+    expect(google.sent("create_draft")).toEqual([]);
+    expect(drive.names()).not.toContain("download_file_content");
+  });
+});
+
 describe("changing a draft", () => {
   const update = (google: ReturnType<typeof server>, args: Args) => google.call("gmail_update_draft", { draft_id: "FAKE-d1", ...args });
   const file = { filename: "a.pdf", mime_type: "application/pdf", base64: btoa("%PDF") };
@@ -252,7 +288,7 @@ describe("changing a draft", () => {
 describe("a file sent to a draft", () => {
   const toDraft = { kind: "gmail-draft", draftId: "FAKE-d1" } as const;
   const staged = async (gmail: GmailMcp, size = 4) => {
-    const ctx = fakeContext({ gmail: gmail as never });
+    const ctx = fakeContext({ gmail });
     const { id } = await ctx.staging().put("a".repeat(32), { name: "a.pdf", mimeType: "application/pdf", size }, bytes("x".repeat(size)));
     return { ctx, from: { kind: "transit", id } as const };
   };
@@ -305,9 +341,6 @@ describe("labels and filters", () => {
   });
 
   it.each([
-    ["gmail_delete_draft", { draft_id: "d", confirm: true }],
-    ["gmail_delete_label", { label_id: "l", confirm: true }],
-    ["gmail_delete_filter", { filter_id: "f", confirm: true }],
     ["gmail_modify_labels", { message_id: "m", add_label_ids: ["TRASH"] }],
     ["gmail_get_attachment", { message_id: "m", attachment_id: "a" }],
   ])("%s says it cannot be done, and does nothing", async (name, args) => {
@@ -337,7 +370,7 @@ describe("an attachment, once it can be fetched by mail", () => {
     return handlers.get("gmail_get_attachment")!({ message_id: "FAKE-m1", attachment_id: "FAKE-a1" });
   };
 
-  it("gmail_get_attachment answers as it does over REST", async () => {
+  it("gmail_get_attachment answers with the bytes", async () => {
     const { gmail, asked } = fetching();
     const result = await tool(gmail);
     expect(JSON.parse(result.content[0]!.text)).toEqual({ size: 3, base64: "YWJj" });

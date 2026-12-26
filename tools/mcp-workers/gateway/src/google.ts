@@ -1,15 +1,13 @@
-// Google OAuth for the gateway, two distinct flows:
+// Google OAuth for the gateway: two flows, each with its own client.
 //
 // - Identity: connector auth and manage sign-in authenticate the human with
 //   openid+email and nothing else. No offline access, no refresh token — the
 //   access token is used once for userinfo and dropped.
 // - Linking: /manage kicks off a real service-scope authorization
 //   (access_type=offline + prompt=consent) whose refresh token is what the
-//   vault stores; Gmail/Drive tool calls run on tokens refreshed from it.
-//
-// Google's MCP servers (googlemcp.ts) are reached through a second client, one
-// registered as driving an AI agent. It lives in its own Google Cloud project
-// and only ever links accounts; signing in stays with the first client.
+//   vault stores. Its client is registered as driving an AI agent and lives in
+//   its own Google Cloud project; its tokens go to Google's MCP servers only
+//   (googlemcp.ts).
 //
 // Never request the cloud-platform scope: Workspace accounts then die on
 // Google Cloud session reauth (invalid_rapt) — see the op-oauth history.
@@ -24,26 +22,9 @@ export const IDENTITY_SCOPES = ["openid", "email"];
 
 // Link scopes are minimized per link: a read-only link never asks Google for
 // write scopes at all. openid+email ride along so the callback can label the
-// account by its address.
-export const GOOGLE_READ_SCOPES = [
-  "openid",
-  "email",
-  "https://www.googleapis.com/auth/gmail.readonly",
-  "https://www.googleapis.com/auth/drive.readonly",
-];
-
-export const GOOGLE_WRITE_SCOPES = [
-  ...GOOGLE_READ_SCOPES,
-  "https://www.googleapis.com/auth/gmail.compose",
-  "https://www.googleapis.com/auth/gmail.modify",
-  "https://www.googleapis.com/auth/gmail.labels",
-  "https://www.googleapis.com/auth/gmail.settings.basic",
-  "https://www.googleapis.com/auth/drive",
-];
-
-// The same split for the MCP client: what Google lists for its Calendar,
-// Drive and Gmail servers, except that Drive writes take the full scope. drive.file would
-// only reach files this app created.
+// account by its address. The rest is what Google lists for its Calendar, Drive
+// and Gmail servers, except that Drive writes take the full scope: drive.file
+// would only reach files this app created.
 export const GOOGLE_MCP_READ_SCOPES = [
   "openid",
   "email",
@@ -63,11 +44,7 @@ export const GOOGLE_MCP_WRITE_SCOPES = [
   "https://www.googleapis.com/auth/gmail.settings.basic",
 ];
 
-const WRITE_ONLY_SCOPES = new Set(
-  [...GOOGLE_WRITE_SCOPES, ...GOOGLE_MCP_WRITE_SCOPES].filter(
-    (scope) => !GOOGLE_READ_SCOPES.includes(scope) && !GOOGLE_MCP_READ_SCOPES.includes(scope),
-  ),
-);
+const WRITE_ONLY_SCOPES = new Set(GOOGLE_MCP_WRITE_SCOPES.filter((scope) => !GOOGLE_MCP_READ_SCOPES.includes(scope)));
 
 // A linked account carries write capability iff its granted scopes include
 // any of the write-only ones (granular consent can subset what we asked for).
