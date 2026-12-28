@@ -51,7 +51,7 @@ const capsLine =
   "Drive targets are streamed, except for an account reached through Google's MCP server, which takes files up to 10 MB. A file over a cap is refused before any bytes move.";
 
 function curlFor(method: "GET" | "PUT", url: string): string {
-  return method === "PUT" ? `curl -T <path> "${url}"` : `curl -o <path> "${url}"`;
+  return method === "PUT" ? `curl -sS --fail-with-body -T <path> "${url}"` : `curl -sS --fail-with-body -o <path> "${url}"`;
 }
 
 export function registerFileReadTools(server: McpServer, ctx: GatewayToolContext): void {
