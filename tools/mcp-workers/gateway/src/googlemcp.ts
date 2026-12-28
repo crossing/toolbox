@@ -12,7 +12,7 @@
 // changes that reach other people usually. Given somewhere to keep such a call
 // (`hold`, approvals.ts), the client declares the elicitation capability and
 // hands the prompt over. Without one it declares nothing and Google refuses the
-// call. Only answer() replies to a prompt, and only the approvals page calls it.
+// call. Only answer() replies to a prompt, and only with a choice the owner made.
 
 import { boundFetch, type Fetcher } from "@toolbox/mcp-shared";
 import type { GoogleTokenProvider } from "./googleapi";

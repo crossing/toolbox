@@ -127,12 +127,23 @@ file URL.
 
 Google's MCP servers hold some calls until the account's owner approves them.
 The gateway keeps the exact request, encrypted, in the owner's vault for up to 7
-days and gives the agent an id. The owner decides on `/manage/approvals`; the
-agent reads the outcome with `gateway_approval_result`.
+days. The owner can decide in two places; whichever answers first counts:
 
-Nothing else can answer. The gateway does not hand the prompt to the calling MCP
-client, because it cannot tell whether an agent controls that client. An
-"always allow" is kept by Google for 90 days and covers every agent on the
+- **In the chat**, when the client says it can show a form (MCP 2026-07-28,
+  `elicitation`). The tool answers with Google's question, and the client's
+  repeat of the call carries the choice (`gateway/src/chatapproval.ts`).
+- **On `/manage/approvals`**, always. The agent gets an id and a link, and reads
+  the outcome with `gateway_approval_result`. A question that was declined,
+  cancelled or left alone in the chat also stays here.
+
+The gateway cannot see who answered in the chat. An agent that can answer its own
+client's prompts, for instance through a Claude Code `Elicitation` hook, can
+approve its own calls. That is accepted for the convenience. To limit it, "always
+allow this tool" is offered only on the page, and decisions made in the chat are
+marked so in the audit log. To take it back, stop passing the services
+`askingServer` in `gateway/src/index.ts`.
+
+An "always allow" is kept by Google for 90 days and covers every agent on the
 gateway, since Google sees them as one; remove it in
 [Workspace Studio](https://studio.workspace.google.com/settings).
 

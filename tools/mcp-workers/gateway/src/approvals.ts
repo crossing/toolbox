@@ -4,13 +4,9 @@
 // is kept, encrypted, in the owner's vault; the agent gets an id and the
 // address of /manage/approvals. The owner decides there, the gateway repeats
 // the call with that decision, and the agent collects the outcome with
-// gateway_approval_result.
-//
-// A prompt is only ever answered on that page, behind the owner's own sign-in.
-// It is not passed on to the calling MCP client, although the protocol allows
-// it: Google's guide makes the prompt a safeguard only when the client is a
-// host the model cannot drive, and the gateway has no way to tell which of its
-// clients are. So no tool, and no MCP reply, can approve anything.
+// gateway_approval_result. A client that can show the question gets to ask it
+// in the chat instead (chatapproval.ts); the page then stays open as well, and
+// whichever answers first decides.
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -145,9 +141,11 @@ export class Approvals {
 }
 
 export const isRefusal = (choice: string) => choice.startsWith("DENY");
+/** Applies to every later call of that tool, whoever it reaches. */
+export const isToolWide = (choice: string) => choice === "ALLOW_TOOL_ALWAYS";
 
 /** What the agent is told while and after the owner decides. */
-function report(approval: Approval, url: string): Record<string, unknown> {
+export function report(approval: Approval, url: string): Record<string, unknown> {
   const { id, status, tool } = approval;
   const base = { approval_id: id, status, google_tool: tool };
   switch (status) {
@@ -171,8 +169,8 @@ export function registerApprovalTools(server: McpServer, approvals: () => Approv
     "gateway_approval_result",
     {
       description:
-        "Check a call that answered `waiting_for_approval`: whether the account owner approved it on the gateway's " +
-        "approvals page, and its result if so. Only the owner can approve, on that page. Check when they say they have " +
+        "Check a call that answered `waiting_for_approval`: whether the account owner approved it, and its " +
+        "result if so. Only the owner can approve, in the chat if it asked them or on the gateway's approvals page. Check when they say they have " +
         "decided; do not poll.",
       inputSchema: z.object({ approval_id: z.string().min(1) }),
       annotations: READ_ONLY,
