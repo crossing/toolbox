@@ -36,6 +36,7 @@ const PRIVACY = `<a class="back" href="/">← gateway</a>
     <li>A log of the changes assistants asked for: when, which tool, a short excerpt of the request, and which
     assistant. The excerpt can include text from a message or file name.</li>
     <li>Files passed between services, for up to 7 days.</li>
+    <li>Copies of files attached to an email draft, until the draft is sent or deleted. They are removed within a day of that.</li>
     <li>Requests waiting for your approval and their outcomes, encrypted, for up to 7 days.</li>
     <li>Your messages, if you connect WhatsApp or SMS.</li>
     <li>Short-lived technical logs of requests, kept by Cloudflare.</li>
