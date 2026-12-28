@@ -57,8 +57,8 @@
   // deploy, with its 7-day lifecycle rule; docs/mcp-workers-infra.md has the
   // commands. It stays private: no public access, no custom domain.
   "r2_buckets": [{ "binding": "TRANSIT_BUCKET", "bucket_name": "gateway-transit" }],
-  // No cron. An empty list, because leaving the key out keeps the old one.
-  "triggers": { "crons": [] },
+  // Daily: the files of drafts that are gone (src/draftfiles.ts).
+  "triggers": { "crons": ["23 4 * * *"] },
   // Invocation logs record request URLs, so /files/<token> bearer URLs land in
   // Workers Logs (an opaque id, but live for 15 minutes): an accepted
   // exposure, see docs/mcp-workers-infra.md.

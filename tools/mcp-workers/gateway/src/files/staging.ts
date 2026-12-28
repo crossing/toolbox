@@ -6,6 +6,8 @@
 //   so an id leaked to another user names nothing.
 // - Files last 7 days. The expiry is stored with the file and checked on every
 //   read; the bucket's lifecycle rule only reclaims the space, up to a day late.
+//   The files of unsent drafts are the exception: they are kept apart, under
+//   drafts/, until the draft is gone (draftfiles.ts).
 // - A file copied out of a linked account records which one (`origin`), so
 //   unlinking the account can delete what was staged from it.
 
@@ -47,10 +49,12 @@ export class StagingArea {
     private bucket: StagingBucket,
     owner: string,
     private now: () => number = Date.now,
+    /** "drafts" holds the files of unsent drafts (draftfiles.ts), which do not expire by age. */
+    private folder: "staged" | "drafts" = "staged",
   ) {
     const name = owner.trim().toLowerCase();
     if (!name) throw new Error("a staging area needs an owner");
-    this.prefix = `staged/${encodeURIComponent(name)}/`;
+    this.prefix = `${folder}/${encodeURIComponent(name)}/`;
   }
 
   /** Stores exactly `meta.size` bytes, or nothing: a short or long body is refused. */
@@ -88,7 +92,7 @@ export class StagingArea {
         customMetadata: {
           name,
           type: safeMediaType(meta.mimeType),
-          expires: String(this.now() + STAGED_MS),
+          expires: String(this.folder === "drafts" ? Number.MAX_SAFE_INTEGER : this.now() + STAGED_MS),
           ...(origin !== undefined && { origin: encodeURIComponent(origin) }),
         },
       });
@@ -136,6 +140,18 @@ export class StagingArea {
     // R2 deletes at most 1000 keys per call.
     for (let i = 0; i < keys.length; i += 1000) await this.bucket.delete(keys.slice(i, i + 1000));
     return keys.length;
+  }
+
+  /** Ids of the files stored before `time`. */
+  async idsBefore(time: number): Promise<string[]> {
+    const ids: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page: R2Objects = await this.bucket.list({ prefix: this.prefix, ...(cursor && { cursor }) });
+      for (const object of page.objects) if (object.uploaded.getTime() < time) ids.push(object.key.slice(this.prefix.length));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    return ids;
   }
 
   private async live(id: string, object: R2Object | null): Promise<StagedFile> {

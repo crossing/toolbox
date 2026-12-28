@@ -250,7 +250,7 @@ describe("changing a draft", () => {
     expect(google.sent("update_draft")).toEqual([
       { draftId: "FAKE-d1", subject: "New", attachments: [{ filename: "a.pdf", mimeType: "application/pdf", content: btoa("%PDF") }] },
     ]);
-    expect(body).toMatchObject({ updated: ["subject"], addedAttachments: [{ filename: "a.pdf" }], removedAttachments: [] });
+    expect(body).toMatchObject({ updated: ["subject"], attachments: [{ filename: "a.pdf" }] });
   });
 
   it.each([
@@ -271,13 +271,12 @@ describe("changing a draft", () => {
     const google = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
     const { body } = await update(google, { remove_attachments: ["*"], add_attachments: [file] });
     expect(google.calls.map((c) => c.name)).toEqual(["update_draft"]);
-    expect(body).toMatchObject({ removedAttachments: ["*"], addedAttachments: [{ filename: "a.pdf" }] });
+    expect(body).toMatchObject({ attachments: [{ filename: "a.pdf" }] });
   });
 
   it.each([
     ["emptying cc", { cc: "" }],
     ["emptying the subject", { subject: " " }],
-    ["removing one attachment by name", { remove_attachments: ["a.pdf"] }],
   ])("refuses %s, which the server would ignore or get wrong", async (_what, args) => {
     const google = server();
     const { isError, text } = await update(google, args);
@@ -315,7 +314,7 @@ describe("a draft's whole attachment list, by ref", () => {
     const first = created.body.attachments[0].ref;
     expect(first).toBe(`transit:${A}`);
     const added = await update(google, { attachment_refs: [{ ref: first }, { ref: `transit:${B}` }] });
-    const refs = added.body.addedAttachments.map(({ ref }: { ref: string }) => ({ ref }));
+    const refs = added.body.attachments.map(({ ref }: { ref: string }) => ({ ref }));
     await update(google, { body: "New text", attachment_refs: refs });
     const both = [
       { filename: "a.txt", mimeType: "text/plain", content: btoa("aaaa") },
@@ -382,7 +381,7 @@ describe("a file sent to a draft", () => {
   it("is refused when the draft has attachments, or the file is too big", async () => {
     const full = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
     const first = await staged(full.gmail);
-    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments already/);
+    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments the gateway did not put there/);
     const google = server();
     const second = await staged(google.gmail, FILE_CAPS.googleMcp + 1);
     await expect(transfer(second.from, toDraft, second.ctx)).rejects.toThrow(/cap is/);

@@ -31,9 +31,10 @@ import { DriveMcp } from "./drivemcp";
 import { receiveAttachmentMail } from "./attachmentmail";
 import { approvalStateCodec, askingServer } from "./chatapproval";
 import { publicPage } from "./about";
+import { DraftFiles, sweepDraftFiles } from "./draftfiles";
 import { vaultFor, type Env } from "./env";
 import { MailFetch } from "./mailfetch";
-import { fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
+import { draftAreaFor, fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
 import { signToken } from "./files/signed";
 import { FileError } from "./files/types";
 import { accountOrigin } from "./files/staging";
@@ -139,7 +140,8 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
         address: env.ATTACHMENT_ADDRESS?.trim(),
         sent: (messageId) => ctx.audit("gmail_forward_to_gateway", `message ${messageId}, for its attachments`, "ok"),
       });
-      return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined);
+      const kept = new DraftFiles(vault, draftAreaFor(env, email), label);
+      return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined, kept);
     },
     driveClient: async (account) => new DriveMcp(await ctx.googleMcpClient("drive", account)),
     freeagentClient: async () => {
@@ -345,6 +347,25 @@ export default {
     const files = await handleFilesRequest(request, env);
     if (files) return files;
     return oauthProvider.fetch(request, env, ctx);
+  },
+  /** Daily: deletes the kept files of drafts that were sent or deleted. */
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    for (const user of env.ALLOWED_EMAILS.split(",").map((entry) => entry.trim()).filter(Boolean)) {
+      try {
+        const vault = vaultFor(env, user);
+        // With Gmail switched off nothing is asked of it, and so nothing is deleted.
+        if (!(await vault.isServiceEnabled("gmail", SERVICES.find((svc) => svc.id === "gmail")?.defaultEnabled ?? false))) continue;
+        const swept = await sweepDraftFiles({
+          vault,
+          area: draftAreaFor(env, user),
+          exists: async (account, draftId) =>
+            (await new GmailMcp(new GoogleMcpClient(vaultTokenSource(vault, GOOGLE_MCP_ACCOUNT_SERVICE, account))).draftMessageId(draftId)) !== null,
+        });
+        console.log("draft files swept", JSON.stringify(swept));
+      } catch {
+        console.error("the draft file sweep failed for one user");
+      }
+    }
   },
   /** Mail for ATTACHMENT_ADDRESS, by an Email Routing rule. */
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {

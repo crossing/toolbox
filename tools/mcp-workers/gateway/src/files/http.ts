@@ -91,6 +91,11 @@ export function stagingFor(env: Env, email: string, now?: () => number): Staging
   return new StagingArea(env.TRANSIT_BUCKET, email, now);
 }
 
+/** Where the files of a user's unsent drafts are kept (draftfiles.ts). */
+export function draftAreaFor(env: Env, email: string): StagingArea {
+  return new StagingArea(env.TRANSIT_BUCKET, email, undefined, "drafts");
+}
+
 function parseGetTarget(target: string): { fileId: string; exportMime?: string } {
   const [fileId = "", ...rest] = target.split(";");
   const option = rest.join(";");

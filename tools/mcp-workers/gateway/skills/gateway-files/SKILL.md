@@ -28,7 +28,7 @@ Sinks (only valid as `to`):
 |---|---|
 | Drive folder | `drive:folder/<folderId>`; also `drive:folder/root` |
 | Staging area | `drive:folder/_Transit` (not a Drive folder, despite the name; see below) |
-| Gmail draft without attachments | `gmail:draft/<draftId>` (from `gmail_list_drafts`, not a message id) |
+| Existing Gmail draft | `gmail:draft/<draftId>` (from `gmail_list_drafts`, not a message id) |
 | WhatsApp send | `wa:send/<phone in international format, or JID>` |
 | FreeAgent attachment | `freeagent:bill/<id>`, `freeagent:explanation/<id>`, `freeagent:expense/<id>` |
 
@@ -138,45 +138,35 @@ settings: code-execution network egress for chat, and the environment's network 
 for cloud Code and routines. Tell the person which surface is blocked rather than
 working around it.
 
-## Draft attachments: always send the whole list
+## Draft attachments
 
-Google drops a draft's attachments on every change to it, even to its text, and never
-says which files it had. So the refs are the only record of them, and each change goes
-round from staging again:
+A draft keeps its files when the gateway changes it. Google itself drops them on every
+change and never says what they were, so the gateway keeps copies of what it attached,
+for as long as the draft exists, and gives Google the whole set again each time.
 
-1. **Get a ref for every file.** `file_upload_url` for local files; `drive:`, `gmail:`,
-   `wa:` and `freeagent:attachment/` refs work as they are.
-2. **Create the draft with all of them:**
+| To | Call |
+|---|---|
+| Create a draft with files | `gmail_create_draft` with `attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}]` |
+| Add a file | `file_transfer` to `gmail:draft/<draftId>`, or `add_drive_attachments` on `gmail_update_draft` |
+| Remove a file | `gmail_update_draft` with `remove_attachments=["Final.pdf"]` |
+| Change the text only | `gmail_update_draft` with `body`; say nothing about files |
+| Replace all the files | `gmail_update_draft` with `attachment_refs`: the whole new list |
+| Drop all the files | `gmail_update_draft` with `remove_attachments=["*"]` |
 
-   ```
-   gmail_create_draft to=… subject=… body=…  attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}]
-   ```
+`gmail_list_drafts` shows `attachments` for a draft whose files the gateway knows.
 
-   It returns each attachment with its `ref`. Keep that list, with the draft id.
-3. **For any change, send the whole list again** in one `gmail_update_draft`: to add a file,
-   the old refs and the new one; to remove one, the rest; to change only the text, all of
-   them with the new `body`.
-
-   ```
-   gmail_update_draft draft_id=… body=…  attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}, {ref: "transit:<c>"}]
-   ```
-
-- Pass each `filename` override again too; it is not remembered.
+- **A draft written or edited in Gmail may hold files the gateway cannot see**, so a change to
+  it is refused. Ask the person, and do what they say:
+  - the files are still exactly the ones the refusal names: repeat the call with
+    `attachments_confirmed: true`;
+  - they are not: give the whole list with `attachment_refs`, or have them change it in Gmail.
+  Never confirm on your own.
 - Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
 - **A timeout is different: Google may still save the change.** Large files can take a minute.
   Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new
   `message.id` on the draft means the change was made. After a `gmail_create_draft`, look for
   a draft with that subject instead.
-- An update answers with the new list as `addedAttachments`, and `removedAttachments: ["*"]`.
-  That is normal: the old list was replaced.
-- Attaching leaves the staged copy in place, but it still expires after 7 days. If the draft
-  may be changed later than that, file the documents in Drive and use their `drive:` refs.
-  Filing deletes the staged copy, so replace the old ref in your list.
-- **You do not have the refs** (another session made the draft, or the person added files in
-  Gmail): the gateway cannot read those attachments. Ask the person for the files, or to make
-  the change in Gmail. Never replace a list you do not know.
-- `file_transfer` to `gmail:draft/<draftId>` attaches one file to a draft that has none.
-- `remove_attachments: ["*"]` leaves the draft with no attachments.
+- The copies are deleted within a day of the draft being sent or deleted.
 
 ## `_Transit`
 

@@ -97,13 +97,19 @@ It must exist before the gateway is deployed. From `tools/mcp-workers`:
 
 ```
 npx wrangler r2 bucket create gateway-transit
-npx wrangler r2 bucket lifecycle add gateway-transit transit-expiry --expire-days 7
+npx wrangler r2 bucket lifecycle add gateway-transit transit-expiry staged/ --expire-days 7
 npx wrangler r2 bucket lifecycle list gateway-transit
 ```
 
 The gateway refuses a file from the moment it is 7 days old; the lifecycle
 rule only reclaims the space. Deletion is final, there is no trash. Unlinking an
 account on `/manage` also deletes the files staged from it.
+
+The rule must be limited to `staged/`. Under `drafts/` the gateway keeps the files
+it attached to Gmail drafts, for as long as the draft exists, because Google drops
+them on every change and cannot give them back (`gateway/src/draftfiles.ts`). A
+daily cron asks Gmail about each of those drafts and deletes the files of the ones
+that were sent or deleted. It deletes nothing when Gmail cannot be asked.
 
 Deleting the Worker does not delete the bucket. Empty it, then
 `npx wrangler r2 bucket delete gateway-transit`.
@@ -307,10 +313,10 @@ Gmail:
 - attachments on received mail are fetched by mail, see below;
 - drafts, labels and filters cannot be deleted, so there are no tools for it.
   Trash and Spam cannot be set as labels: the tool says so and changes nothing;
-- an update drops every attachment a draft has unless they are all sent again,
-  and the server does not list them. So a draft that has any is left alone
-  unless `gmail_update_draft` is called with `remove_attachments: ["*"]` and the
-  files it should end up with;
+- Google drops a draft's attachments on any change and never lists them. The
+  gateway keeps copies of what it attached (see the R2 bucket) and gives them
+  again; a draft that was written or edited in Gmail is refused until the owner
+  says which files it has;
 - a draft joins a thread only as a reply to a message in it, and Google adds the
   quoted original itself. Recipients' display names are dropped;
 - `gmail_search` finds threads and shows up to 5 messages of each, not all of

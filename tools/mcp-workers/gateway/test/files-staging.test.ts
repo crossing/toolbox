@@ -234,7 +234,7 @@ describe("unlinking an account on /manage", () => {
   it("still unlinks, and says so, when the staged files cannot be reached", async () => {
     const { response, labels } = await unlink(true);
     expect(response.status).toBe(502);
-    expect(await response.text()).toContain("The account is unlinked, but files staged from it could not be deleted");
+    expect(await response.text()).toContain("The account is unlinked, but files kept from it could not be deleted");
     expect(labels).toEqual(["kept@example.test"]);
   });
 });
