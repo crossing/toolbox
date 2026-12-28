@@ -28,7 +28,7 @@ Sinks (only valid as `to`):
 |---|---|
 | Drive folder | `drive:folder/<folderId>`; also `drive:folder/root` |
 | Staging area | `drive:folder/_Transit` (not a Drive folder, despite the name; see below) |
-| Existing Gmail draft | `gmail:draft/<draftId>` (from `gmail_list_drafts`, not a message id) |
+| Gmail draft without attachments | `gmail:draft/<draftId>` (from `gmail_list_drafts`, not a message id) |
 | WhatsApp send | `wa:send/<phone in international format, or JID>` |
 | FreeAgent attachment | `freeagent:bill/<id>`, `freeagent:explanation/<id>`, `freeagent:expense/<id>` |
 
@@ -138,6 +138,40 @@ settings: code-execution network egress for chat, and the environment's network 
 for cloud Code and routines. Tell the person which surface is blocked rather than
 working around it.
 
+## Draft attachments: always send the whole list
+
+Google drops a draft's attachments on every change to it, even to its text, and never
+says which files it had. So the refs are the only record of them, and each change goes
+round from staging again:
+
+1. **Get a ref for every file.** `file_upload_url` for local files; `drive:`, `gmail:`,
+   `wa:` and `freeagent:attachment/` refs work as they are.
+2. **Create the draft with all of them:**
+
+   ```
+   gmail_create_draft to=… subject=… body=…  attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}]
+   ```
+
+   It returns each attachment with its `ref`. Keep that list, with the draft id.
+3. **For any change, send the whole list again** in one `gmail_update_draft`: to add a file,
+   the old refs and the new one; to remove one, the rest; to change only the text, all of
+   them with the new `body`.
+
+   ```
+   gmail_update_draft draft_id=… body=…  attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}, {ref: "transit:<c>"}]
+   ```
+
+- Pass each `filename` override again too; it is not remembered.
+- Every file is fetched before the draft is touched. If one fails, the draft is as it was.
+- Attaching leaves the staged copy in place, but it still expires after 7 days. If the draft
+  may be changed later than that, file the documents in Drive and use their `drive:` refs.
+  Filing deletes the staged copy, so replace the old ref in your list.
+- **You do not have the refs** (another session made the draft, or the person added files in
+  Gmail): the gateway cannot read those attachments. Ask the person for the files, or to make
+  the change in Gmail. Never replace a list you do not know.
+- `file_transfer` to `gmail:draft/<draftId>` attaches one file to a draft that has none.
+- `remove_attachments: ["*"]` leaves the draft with no attachments.
+
 ## `_Transit`
 
 `_Transit` is the gateway's own staging area. It is not in Drive and nobody can browse it:
@@ -159,13 +193,13 @@ A transfer over a cap is refused before any bytes move, with both numbers in the
 | Path | Ceiling | Why |
 |---|---|---|
 | Drive → Drive folder (same account) | none | server-side move or copy |
-| Any source → Drive folder | streamed | resumable upload |
+| Any other source → Drive folder | 10 MB | one base64 message to Google |
 | Any source → `_Transit` | 100 MB | keeps staging small |
-| Gmail attachment as a source | 25 MB | one base64 JSON field |
+| Gmail attachment as a source | 25 MB, encoding included | arrives by mail |
 | Google-native export | 10 MB | Drive's export limit |
 | WhatsApp media as a source | 100 MB (32 MB if the message has no size) | bridge streaming ceiling |
 | FreeAgent attachment as a source | streamed; the sink's cap applies | read from FreeAgent's storage |
-| → Gmail draft | 18 MB total, less what the draft already holds | 25 MB message after encoding |
+| → Gmail draft | 10 MB for all its files | one base64 message to Google |
 | → WhatsApp send | 5 MB | bridge send limit |
 | → FreeAgent attachment | 5 MB | conservative; base64 in JSON |
 | Signed PUT upload | 100 MB | Workers request body limit |

@@ -22,7 +22,7 @@ async function catalog() {
   const server = new McpServer({ name: "probe", version: "0" });
   const stub = (async () => ({}) as never) as never;
   registerGmailReadTools(server, stub);
-  registerGmailWriteTools(server, stub, stub);
+  registerGmailWriteTools(server, stub, stub, {} as never);
   // The same path tools/list takes.
   const listed = await (
     server.server as unknown as {
@@ -87,6 +87,7 @@ describe("gmail catalog", () => {
       "account",
       "add_attachments",
       "add_drive_attachments",
+      "attachment_refs",
       "bcc",
       "body",
       "cc",
