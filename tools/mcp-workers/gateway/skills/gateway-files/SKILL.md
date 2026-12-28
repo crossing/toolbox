@@ -162,7 +162,10 @@ round from staging again:
    ```
 
 - Pass each `filename` override again too; it is not remembered.
-- Every file is fetched before the draft is touched. If one fails, the draft is as it was.
+- Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
+- **A timeout is different: Google may still save the change.** Large files can take a minute.
+  Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new
+  `message.id` on the draft means the change was made.
 - Attaching leaves the staged copy in place, but it still expires after 7 days. If the draft
   may be changed later than that, file the documents in Drive and use their `drive:` refs.
   Filing deletes the staged copy, so replace the old ref in your list.
