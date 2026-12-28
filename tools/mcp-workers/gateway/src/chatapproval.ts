@@ -1,10 +1,15 @@
 // Asks the owner in the chat, for a client that can show the question.
 //
 // Google holds a call, approvals.ts keeps it, and here the tool answers with
-// Google's own question (MCP "input_required", 2026-07-28) instead of
+// Google's question (MCP "input_required", 2026-07-28) instead of
 // `waiting_for_approval`. The client shows it and repeats the tool call with
-// the choice; that repeat never reaches the tool. It only decides the call
+// the answer; that repeat never reaches the tool. It only decides the call
 // that was kept, so changed arguments change nothing.
+//
+// Google asks with a list of choices. Claude Code draws that as a field to fill
+// in above its own Accept and Decline, which is two questions for one decision.
+// So here Accept is Google's "allow once" and Decline its "don't allow", and an
+// "always allow" for one recipient or file is an optional tick box.
 //
 // The gateway cannot see who answered. A client whose agent can answer its own
 // prompts, such as Claude Code with an Elicitation hook, can approve for the
@@ -15,8 +20,8 @@
 //    kept call, so an approval id alone is not enough to decide it;
 //  - every decision made here is in the audit log as made in the chat.
 //
-// A question nobody answered is not a refusal. Clients also decline or cancel
-// by themselves, for instance in a scheduled run, so the call stays on the page.
+// A question nobody saw is not a refusal. Clients can cancel or decline at once
+// by themselves, for instance in a scheduled run; then the call stays on the page.
 
 import {
   CLIENT_CAPABILITIES_META_KEY,
@@ -32,7 +37,10 @@ import { callerFromContext, type CallerInfo } from "./caller";
 import { GOOGLE_MCP_SERVERS, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import { asError, asResult, WAITING_META } from "./toolutil";
 
-const KEY = "approval_choice";
+const KEY = "approval";
+const ALWAYS = "always";
+/** A decline sooner than this came from the client, not from someone reading. */
+const TOO_FAST_MS = 3000;
 /** Claude shows at most this much, and a question cut short is not informed consent. */
 const MAX_MESSAGE = 4000;
 /** Clients give up within minutes; after that the page is still there for 7 days. */
@@ -41,6 +49,7 @@ const TTL_SECONDS = 10 * 60;
 interface State {
   id: string;
   tool: string;
+  askedAt: number;
 }
 
 export interface ChatApprovalOptions {
@@ -72,21 +81,35 @@ function canAsk(ctx: ServerContext | undefined): ctx is ServerContext {
 /** Google writes Markdown; clients show plain text. Link targets stay visible. */
 const plain = (text: string) => text.replaceAll("**", "").replace(/\[([^\]\n]*)\]\((https?:[^)\s]*)\)/g, "$1 ($2)");
 
+/** What Accept, Decline and the tick box stand for, or null if Google's choices do not fit that. */
+function choices({ call }: Approval) {
+  const { options } = call.prompt;
+  const refuse = options.find((option) => isRefusal(option.value));
+  if (!refuse || !options.some((option) => option.value === "ALLOW_ONCE")) return null;
+  const lasting = options.filter((o) => !isRefusal(o.value) && o.value !== "ALLOW_ONCE" && !isToolWide(o.value));
+  return { refuse: refuse.value, always: lasting.length === 1 ? lasting[0] : undefined };
+}
+
 function question(approval: Approval) {
-  const { message, title, options } = approval.call.prompt;
-  const offered = options.filter((option) => !isToolWide(option.value));
-  const text = `${GOOGLE_MCP_SERVERS[approval.call.server].title} · ${approval.tool}, as ${approval.account}\n\n${plain(message)}`;
-  const fits = text.length <= MAX_MESSAGE && offered.some((o) => isRefusal(o.value)) && offered.some((o) => !isRefusal(o.value));
-  if (!fits) return null;
+  const offered = choices(approval);
+  const { message, title } = approval.call.prompt;
+  const text = `${GOOGLE_MCP_SERVERS[approval.call.server].title} · ${approval.tool}, as ${approval.account}\n\n${plain(message)}\n\n${title}`;
+  if (!offered || text.length > MAX_MESSAGE) return null;
+  const { always } = offered;
   return inputRequired.elicit({
     message: text,
-    // The shape Google's own servers send, which clients turn into buttons.
-    requestedSchema: {
-      type: "object",
-      required: [KEY],
-      properties: { [KEY]: { type: "string", title, enum: offered.map((o) => o.value), enumNames: offered.map((o) => o.label) } },
-    },
+    requestedSchema: { type: "object", properties: always ? { [ALWAYS]: { type: "boolean", title: always.label, default: false } } : {} },
   });
+}
+
+/** Google's choice for what the client sent back; undefined if nobody decided. */
+function chosen(approval: Approval, state: State, ctx: ServerContext): string | undefined {
+  const offered = choices(approval);
+  const answer = inputResponse(ctx.mcpReq.inputResponses, KEY);
+  if (!offered || answer.kind !== "elicit") return undefined;
+  if (answer.action === "decline") return Date.now() - state.askedAt < TOO_FAST_MS ? undefined : offered.refuse;
+  if (answer.action !== "accept") return undefined;
+  return offered.always && answer.content?.[ALWAYS] === true ? offered.always.value : "ALLOW_ONCE";
 }
 
 type Handler = (args: unknown, ctx: ServerContext) => Promise<{ _meta?: Record<string, unknown> }>;
@@ -99,17 +122,15 @@ export function askingServer(server: McpServer, options: ChatApprovalOptions): M
   const ask = async (approval: Approval, tool: string, ctx: ServerContext) => {
     const request = question(approval);
     if (!request) return null;
-    return inputRequired({ inputRequests: { [KEY]: request }, requestState: await codec.mint({ id: approval.id, tool }, ctx) });
+    return inputRequired({ inputRequests: { [KEY]: request }, requestState: await codec.mint({ id: approval.id, tool, askedAt: Date.now() }, ctx) });
   };
 
   const settle = async (state: State, tool: string, ctx: ServerContext) => {
     const approval = state.tool === tool ? await approvals.get(state.id) : null;
     if (!approval) return asError(new GoogleMcpError("No such approval request."));
-    const answer = inputResponse(ctx.mcpReq.inputResponses, KEY);
-    const choice = answer.kind === "elicit" && answer.action === "accept" ? answer.content?.[KEY] : undefined;
-    // Nobody chose, or it was decided on the page meanwhile: say how it stands.
-    if (typeof choice !== "string" || approval.status !== "waiting") return asResult(report(approval, url));
-    if (isToolWide(choice)) return asResult({ ...report(approval, url), note: "That choice can only be made on the approvals page." });
+    const choice = chosen(approval, state, ctx);
+    // Nobody decided here, or it was decided on the page meanwhile: say how it stands.
+    if (!choice || approval.status !== "waiting") return asResult(report(approval, url));
 
     const decided = await approvals.decide(approval.id, choice, options.client);
     try {

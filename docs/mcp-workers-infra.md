@@ -130,11 +130,13 @@ The gateway keeps the exact request, encrypted, in the owner's vault for up to 7
 days. The owner can decide in two places; whichever answers first counts:
 
 - **In the chat**, when the client says it can show a form (MCP 2026-07-28,
-  `elicitation`). The tool answers with Google's question, and the client's
-  repeat of the call carries the choice (`gateway/src/chatapproval.ts`).
+  `elicitation`). Accept allows it once, Decline refuses it, and where Google
+  offers "always" for one recipient or file there is a tick box for that
+  (`gateway/src/chatapproval.ts`).
 - **On `/manage/approvals`**, always. The agent gets an id and a link, and reads
-  the outcome with `gateway_approval_result`. A question that was declined,
-  cancelled or left alone in the chat also stays here.
+  the outcome with `gateway_approval_result`. A question that was cancelled or
+  left alone in the chat, or declined within 3 seconds, also stays here: some
+  clients answer by themselves when nobody is there.
 
 The gateway cannot see who answered in the chat. An agent that can answer its own
 client's prompts, for instance through a Claude Code `Elicitation` hook, can
