@@ -117,7 +117,7 @@ export function asError(err: unknown) {
   return { content: [{ type: "text" as const, text }], isError: true };
 }
 
-/** Marks an answer that means "not done yet", for the audit log. */
+/** On an answer that means "not done yet": the id of the kept call. */
 export const WAITING_META = "gateway/waitingForApproval";
 
 function asWaiting(err: ApprovalPendingError) {
@@ -130,7 +130,7 @@ function asWaiting(err: ApprovalPendingError) {
         "Google wants the account owner to approve this, so nothing has changed yet. Give them the url and say what it is for. " +
         "Do not repeat the call. When they have decided, call gateway_approval_result with approval_id.",
     }),
-    _meta: { [WAITING_META]: true },
+    _meta: { [WAITING_META]: err.approvalId },
   };
 }
 

@@ -1,21 +1,18 @@
 // /manage/approvals — where the owner decides on calls Google holds for
-// approval (approvals.ts). The only place in the gateway that can.
+// approval (approvals.ts), and the only place to allow a tool for good.
 //
 // What a request says comes from an agent and from Google, and may quote
 // strangers' text, so all of it is shown as escaped plain text. The exact
 // arguments are shown under Google's summary, because they are what will run.
 
 import { escapeHtml } from "@toolbox/mcp-shared";
-import { Approvals, isRefusal, type Approval } from "./approvals";
+import { Approvals, isRefusal, isToolWide, type Approval } from "./approvals";
 import { vaultFor, type Env } from "./env";
 import { GOOGLE_MCP_SERVERS } from "./googlemcp";
 import { notice, page, pill } from "./html";
 import { googleMcpClientForUser } from "./users";
 
 const TONES = { waiting: "warn", deciding: "warn", done: "ok", refused: "idle", expired: "idle", failed: "err" } as const;
-
-/** Applies to every later call of that tool, whoever it reaches. */
-const isToolWide = (choice: string) => choice === "ALLOW_TOOL_ALWAYS";
 
 const time = (ms: number) => `${new Date(ms).toISOString().replace("T", " ").slice(0, 16)} UTC`;
 

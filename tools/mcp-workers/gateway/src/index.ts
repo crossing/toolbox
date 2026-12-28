@@ -29,6 +29,7 @@ import {
 import { Approvals } from "./approvals";
 import { DriveMcp } from "./drivemcp";
 import { receiveAttachmentMail } from "./attachmentmail";
+import { approvalStateCodec, askingServer } from "./chatapproval";
 import { vaultFor, type Env } from "./env";
 import { MailFetch } from "./mailfetch";
 import { fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
@@ -59,6 +60,7 @@ import { handleSmsHook } from "./smshook";
 import { dispatchSms, dlrUrl } from "./smssend";
 import { vaultTokenSource, type TokenService, type VaultTokenSource } from "./tokencache";
 import { NoLinkedAccountError, ServiceDisabledError } from "./toolutil";
+import { googleMcpClientForUser } from "./users";
 import { bridgeFor } from "./whatsapp";
 
 export { UserVault } from "./vault";
@@ -76,7 +78,6 @@ const SERVER_NAME = "gateway";
 const SERVER_VERSION = "0.4.0";
 
 async function buildServer(env: Env, props: GatewayProps | undefined): Promise<McpServer> {
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
   // One token source per resolved account for this request, holding only an
   // access token and its expiry; refresh tokens stay in the vault, which
   // alone refreshes. Per request rather than per isolate: the sources hold
@@ -84,6 +85,10 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
   const tokenSources = new Map<string, VaultTokenSource>();
   const email = props?.userId ?? "";
   const vault = vaultFor(env, email);
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    { requestState: { verify: approvalStateCodec(env.COOKIE_SECRET, email).verify } },
+  );
   // Fail closed per call: enablement and account linkage are re-read from
   // the vault, so manage-page changes bite mid-conversation.
   const assertEnabled = async (service: string) => {
@@ -191,10 +196,18 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
   // symmetric at the cost of putting disabled tools in every client's list;
   // the asymmetry is the better trade, so it is documented rather than removed.
   const config = await vault.getCatalogConfig(defaultServiceToggles());
+  const asking = askingServer(server, {
+    approvals,
+    url: approvalsUrl,
+    email,
+    secret: env.COOKIE_SECRET,
+    client: ({ service, account }) => googleMcpClientForUser(env, email, service, account),
+    audit: ctx.audit,
+  });
   for (const svc of SERVICES) {
     if (!config.services[svc.id]) continue;
-    svc.registerRead(server, ctx);
-    if (ctx.canWrite) svc.registerWrite?.(server, ctx);
+    svc.registerRead(asking, ctx);
+    if (ctx.canWrite) svc.registerWrite?.(asking, ctx);
   }
   return server;
 }
