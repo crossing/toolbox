@@ -270,7 +270,11 @@ export class GoogleMcpClient {
         };
       } catch {
         // The request may have been acted on before the connection was lost.
-        throw new GoogleMcpError(`${title} ${signal.aborted ? "did not answer in time" : "could not be reached"}. ${UNSURE}`);
+        throw new GoogleMcpError(
+          signal.aborted
+            ? `${title} did not answer in time and may still be working on it. If this was a change, wait a minute and check whether it was made before trying again.`
+            : `${title} could not be reached. ${UNSURE}`,
+        );
       }
     };
     const token = await this.tokens.token();
