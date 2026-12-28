@@ -194,6 +194,12 @@ describe("a client that can show the question", () => {
     expect(rows()[0]).toMatchObject({ status: "waiting" });
   });
 
+  it("still takes an answer after an hour", async () => {
+    const { requestState } = await ask();
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+    expect((await call("calendar_delete_event", DELETE, accept(requestState))).body.status).toBe("done");
+  });
+
   it("asks again when Google does", async () => {
     google = () => held(["ALLOW_ONCE", "DENY_ONCE"]);
     const second = await call("calendar_delete_event", DELETE, accept((await ask()).requestState));
@@ -210,7 +216,7 @@ describe("what an answer in the chat cannot do", () => {
     expect(sent[1]!.inputResponses.approval_choice.content.approval_choice).toBe("ALLOW_ONCE");
   });
 
-  it("decide with only an approval id, after ten minutes, or for another owner, client or tool", async () => {
+  it("decide with only an approval id, after 7 days, or for another owner, client or tool", async () => {
     const state = (await ask()).requestState as string;
     const id = rows()[0]!.id;
     const attempts: [string, string, Client?][] = [
@@ -227,7 +233,7 @@ describe("what an answer in the chat cannot do", () => {
       }
     };
     await refusedAll();
-    vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+    vi.setSystemTime(Date.now() + 7 * 24 * 60 * 60 * 1000 + 1000);
     attempts.push(["calendar_delete_event", state]);
     await refusedAll();
     expect(sent).toHaveLength(1);

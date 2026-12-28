@@ -32,7 +32,7 @@ import {
   type McpServer,
   type ServerContext,
 } from "@modelcontextprotocol/server";
-import { isRefusal, isToolWide, report, type Approval, type Approvals } from "./approvals";
+import { APPROVAL_TTL_MS, isRefusal, isToolWide, report, type Approval, type Approvals } from "./approvals";
 import { callerFromContext, type CallerInfo } from "./caller";
 import { GOOGLE_MCP_SERVERS, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import { asError, asResult, WAITING_META } from "./toolutil";
@@ -43,8 +43,8 @@ const ALWAYS = "always";
 const TOO_FAST_MS = 3000;
 /** Claude shows at most this much, and a question cut short is not informed consent. */
 const MAX_MESSAGE = 4000;
-/** Clients give up within minutes; after that the page is still there for 7 days. */
-const TTL_SECONDS = 10 * 60;
+/** As long as the kept call. Claude Code leaves a question open until it is answered, so a late answer must still count. */
+const TTL_SECONDS = APPROVAL_TTL_MS / 1000;
 
 interface State {
   id: string;
