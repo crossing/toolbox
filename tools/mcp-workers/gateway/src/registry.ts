@@ -70,7 +70,7 @@ export interface GatewayToolContext {
     maxBytes: number;
   }): Promise<{ url: string; expiresAt: number }>;
   // Best-effort write audit into the vault; failures never fail a tool call.
-  audit(tool: string, summary: string, status: "ok" | "error" | "waiting", caller?: CallerInfo): Promise<void>;
+  audit(tool: string, summary: string, status: "ok" | "error" | "waiting" | "refused", caller?: CallerInfo): Promise<void>;
   /** Calls Google holds for the owner, and the page where they decide. */
   approvals: Approvals;
   approvalsUrl: string;
