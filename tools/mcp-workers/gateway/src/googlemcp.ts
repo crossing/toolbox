@@ -28,6 +28,9 @@ export interface GoogleTokenProvider {
 
 const PROTOCOL_VERSION = "2026-07-28";
 const TIMEOUT_MS = 30_000;
+/** For a call that carries a file, either way: Gmail takes over 30 s for a 9 MB attachment. */
+const FILE_TIMEOUT_MS = 150_000;
+const FILE_BODY_CHARS = 500_000;
 const MISSING_CLIENT_CAPABILITY = -32021;
 
 export const GOOGLE_MCP_SERVERS = {
@@ -242,7 +245,7 @@ export class GoogleMcpClient {
   }
 
   private async post(url: string, title: string, name: string, body: string) {
-    const signal = AbortSignal.timeout(TIMEOUT_MS);
+    const signal = AbortSignal.timeout(body.length > FILE_BODY_CHARS || name === "download_file_content" ? FILE_TIMEOUT_MS : TIMEOUT_MS);
     const send = (token: string) =>
       this.fetcher(url, {
         method: "POST",
