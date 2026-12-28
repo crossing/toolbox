@@ -7,6 +7,7 @@ import type { StagingBucket } from "../src/files/staging";
 
 interface Stored {
   bytes: Uint8Array;
+  uploaded: Date;
   customMetadata: Record<string, string>;
 }
 
@@ -14,8 +15,10 @@ const PAGE = 2;
 
 export function fakeBucket() {
   const objects = new Map<string, Stored>();
-  const view = (key: string, { bytes, customMetadata }: Stored, withMetadata = true) => ({
+  const clock = { now: () => Date.now() };
+  const view = (key: string, { bytes, uploaded, customMetadata }: Stored, withMetadata = true) => ({
     key,
+    uploaded,
     size: bytes.byteLength,
     ...(withMetadata && { customMetadata }),
     checksums: { md5: new Uint8Array(createHash("md5").update(bytes).digest()).buffer },
@@ -26,7 +29,7 @@ export function fakeBucket() {
       for (const text of Object.values(customMetadata)) {
         if (!/^[\x20-\x7e]*$/.test(text)) throw new Error("metadata is not header-safe");
       }
-      const stored = { bytes: new Uint8Array(await new Response(value as BodyInit).arrayBuffer()), customMetadata };
+      const stored = { bytes: new Uint8Array(await new Response(value as BodyInit).arrayBuffer()), uploaded: new Date(clock.now()), customMetadata };
       objects.set(key, stored);
       return view(key, stored);
     },
@@ -52,5 +55,5 @@ export function fakeBucket() {
       };
     },
   };
-  return { bucket: bucket as unknown as StagingBucket & R2Bucket, objects };
+  return { bucket: bucket as unknown as StagingBucket & R2Bucket, objects, clock };
 }

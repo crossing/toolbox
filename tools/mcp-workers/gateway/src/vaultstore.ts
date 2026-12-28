@@ -42,6 +42,24 @@ export interface MailFile {
   name: string;
 }
 
+/** The gateway's copy of a file it put on a draft. */
+export interface KeptFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+/** What a draft has, as of the gateway's last change to it (draftfiles.ts). */
+export interface DraftFilesRow {
+  account: string;
+  draftId: string;
+  /** The draft's message id after that change; Gmail gives a new one on every edit. */
+  messageId: string;
+  files: KeptFile[];
+  updatedAt: number;
+}
+
 /** A message forwarded to the gateway for its attachments (mailfetch.ts). */
 export interface MailFetchRow {
   /** SHA-256 of the one-time code the mail carries. */
@@ -122,6 +140,14 @@ CREATE TABLE IF NOT EXISTS mail_fetches (
   finished_at INTEGER,
   error TEXT,
   UNIQUE (account, message_id)
+);
+CREATE TABLE IF NOT EXISTS draft_files (
+  account TEXT NOT NULL,
+  draft_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  files TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (account, draft_id)
 );
 -- Calls Google holds until the owner approves them (approvals.ts).
 CREATE TABLE IF NOT EXISTS approvals (
@@ -336,6 +362,7 @@ export class VaultStore {
     if (service === "google-mcp") {
       this.sql.exec("DELETE FROM approvals WHERE account = ?", label);
       this.sql.exec("DELETE FROM mail_fetches WHERE account = ?", label);
+      this.sql.exec("DELETE FROM draft_files WHERE account = ?", label);
     }
     // Unlinking the default promotes the oldest remaining account so the
     // no-account-parameter path keeps working.
@@ -481,6 +508,30 @@ export class VaultStore {
     this.sql.exec("DELETE FROM mail_fetches WHERE code_hash = ?", codeHash);
   }
 
+  getDraftFiles(account: string, draftId: string): DraftFilesRow | null {
+    const rows = this.sql.exec("SELECT * FROM draft_files WHERE account = ? AND draft_id = ?", account, draftId).toArray();
+    return rows.length === 0 ? null : toDraftFiles(rows[0]!);
+  }
+
+  listDraftFiles(): DraftFilesRow[] {
+    return this.sql.exec("SELECT * FROM draft_files ORDER BY updated_at").toArray().map(toDraftFiles);
+  }
+
+  putDraftFiles(row: DraftFilesRow): void {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO draft_files (account, draft_id, message_id, files, updated_at) VALUES (?, ?, ?, ?, ?)",
+      row.account,
+      row.draftId,
+      row.messageId,
+      JSON.stringify(row.files),
+      row.updatedAt,
+    );
+  }
+
+  deleteDraftFiles(account: string, draftId: string): void {
+    this.sql.exec("DELETE FROM draft_files WHERE account = ? AND draft_id = ?", account, draftId);
+  }
+
   appendAudit(entry: AuditEntry): void {
     this.sql.exec(
       "INSERT INTO audit (ts, tool, summary, status, caller) VALUES (?, ?, ?, ?, ?)",
@@ -504,6 +555,16 @@ export class VaultStore {
         ...(typeof row.caller === "string" ? { caller: parseCaller(row.caller) } : {}),
       }));
   }
+}
+
+function toDraftFiles(row: Record<string, unknown>): DraftFilesRow {
+  return {
+    account: row.account as string,
+    draftId: row.draft_id as string,
+    messageId: row.message_id as string,
+    files: JSON.parse(row.files as string) as KeptFile[],
+    updatedAt: row.updated_at as number,
+  };
 }
 
 function toMailFetch(row: Record<string, unknown>): MailFetchRow {

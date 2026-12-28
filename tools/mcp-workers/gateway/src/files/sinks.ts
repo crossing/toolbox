@@ -7,7 +7,7 @@
 //                          already a Drive file in the same account, copied by
 //                          Drive with no bytes moved.
 //   drive:folder/_Transit  the staging bucket, not Drive (staging.ts).
-//   gmail:draft/<id>       becomes the attachment of a draft that has none.
+//   gmail:draft/<id>       is added to the files the gateway attached before.
 //   wa:send/<recipient>    bridge.sendFile. Sending cannot be undone; the
 //                          calling tool asks for confirm before it gets here.
 //   freeagent:<target>/<id> PUT of { attachment: { data, file_name, content_type } },
@@ -18,11 +18,12 @@
 import { uploadBytes, type DriveFileJson, type DriveMcp } from "../drivemcp";
 import type { GmailMcp } from "../gmailmcp";
 import { FREEAGENT_BASE_URL, FreeAgentApiError, sanitizeFreeagent } from "../freeagentapi";
-import { bytesToBase64 } from "../mime";
+import { bytesToBase64, MAX_ATTACHMENTS } from "../mime";
 import { formatRef } from "./refs";
 import { bridgeFailure, type FileContext } from "./sources";
 import { newStagedId } from "./staging";
 import {
+  enforceCap,
   FileError,
   readAll,
   TRANSIT_FOLDER,
@@ -136,22 +137,30 @@ class GmailDraftSink implements Sink {
     return (this.client ??= this.ctx.gmail(this.ref.account));
   }
 
-  /** Google drops the attachments a draft already has, so one that has any is refused before the source is opened. */
-  async precheck(): Promise<void> {
-    await (await this.gmail()).assertNoAttachments(this.ref.draftId);
+  /** The draft keeps the files it has, so they must be known and leave room; checked before the source is opened. */
+  async precheck(meta: FileMeta): Promise<void> {
+    await this.existing(meta.size);
+  }
+
+  private async existing(adding: number) {
+    const files = await (await this.gmail()).draftFiles(this.ref.draftId);
+    if (files.length >= MAX_ATTACHMENTS) throw new FileError(400, `the draft already has ${files.length} attachments, which is the most it can have`);
+    enforceCap(files.reduce((sum, file) => sum + file.size, adding), this.cap, "the draft's attachments together");
+    return files;
   }
 
   async put(meta: FileMeta, body: SinkBody): Promise<SinkResult> {
+    let existing: Awaited<ReturnType<typeof this.existing>>;
     try {
       // Again, right before the change: the draft may have been edited meanwhile.
-      await this.precheck();
+      existing = await this.existing(meta.size);
     } catch (err) {
       if (!(body instanceof Uint8Array)) await body.cancel();
       throw err;
     }
     const bytes = await readAll(body, this.cap, `"${meta.name}"`);
     const attachment = { filename: meta.name, mimeType: meta.mimeType, base64: bytesToBase64(bytes) };
-    const result = await (await this.gmail()).updateDraft(this.ref.draftId, { attachments: [attachment] });
+    const result = await (await this.gmail()).updateDraft(this.ref.draftId, { attachments: [attachment] }, existing);
     return { name: meta.name, size: bytes.byteLength, result };
   }
 }

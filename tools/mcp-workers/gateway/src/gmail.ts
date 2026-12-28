@@ -249,9 +249,11 @@ function checkRefs(refs: AttachmentRef[] | undefined, others: number): void {
 
 type BuildAttachments = (budget: number) => Promise<Awaited<ReturnType<typeof buildAttachments>> & { refs?: string[] }>;
 
-async function attachmentsFor(build: BuildAttachments) {
-  const { built, totalBytes, refs } = await build(ATTACHMENT_BUDGET);
-  enforceCap(totalBytes, "googleMcp", "the attachments together");
+async function attachmentsFor(build: BuildAttachments, keep: { size: number }[] = []) {
+  const kept = keep.reduce((sum, file) => sum + file.size, 0);
+  const { built, totalBytes, refs } = await build(Math.max(0, ATTACHMENT_BUDGET - kept));
+  enforceCap(kept + totalBytes, "googleMcp", "the attachments together");
+  if (keep.length + built.length > MAX_ATTACHMENTS) throw new FileError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
   return { built, totalBytes, shown: built.map((a, i) => ({ filename: a.filename, mimeType: a.mimeType, ...(refs?.[i] && { ref: refs[i] }) })) };
 }
 
@@ -284,6 +286,8 @@ async function updateDraft(
     remove: string[];
     /** `attachments` is all the draft should have. */
     replace: boolean;
+    /** The owner says a draft edited elsewhere still has the files the gateway gave it. */
+    confirmed: boolean;
     attachments: BuildAttachments;
   },
 ) {
@@ -293,21 +297,23 @@ async function updateDraft(
   if (emptied.length > 0) throw notOverMcp(`empty a draft's ${emptied.join(" or ")}`);
   const dropAll = opts.remove.length === 1 && opts.remove[0] === KEEP_NONE;
   const replaceAll = dropAll || opts.replace;
-  if (opts.remove.length > 0 && !dropAll) {
-    throw notOverMcp(`remove one attachment from a draft and keep the others (remove_attachments ["${KEEP_NONE}"] drops them all, and what you add in the same call is then all it has)`);
-  }
   const fields: DraftFields = Object.fromEntries(
     given.map(([name, value]) => [name, name === "subject" || name === "body" ? value : plainAddresses(value)]),
   );
-  if (!replaceAll) await client.assertNoAttachments(draftId);
-  const { built, shown } = await attachmentsFor(opts.attachments);
-  const draft = await client.updateDraft(draftId, { ...fields, attachments: built });
+  const known = replaceAll ? [] : await client.draftFiles(draftId, opts.confirmed);
+  const missing = dropAll ? [] : opts.remove.filter((name) => !known.some((file) => file.name === name));
+  if (missing.length > 0) {
+    const has = known.map((file) => `"${file.name}"`).join(", ") || "none";
+    throw new FileError(404, `the draft has no attachment "${missing[0]}" (known: ${has}). Nothing was changed.`);
+  }
+  const keep = known.filter((file) => !opts.remove.includes(file.name));
+  const { built, shown } = await attachmentsFor(opts.attachments, keep);
+  const draft = await client.updateDraft(draftId, { ...fields, attachments: built }, keep);
   return {
     ...draft,
     threadId: draft.message.threadId,
     updated: given.map(([name]) => name),
-    removedAttachments: replaceAll ? [KEEP_NONE] : [],
-    addedAttachments: shown,
+    attachments: [...keep.map((file) => ({ filename: file.name, mimeType: file.mimeType })), ...shown],
   };
 }
 
@@ -324,7 +330,7 @@ export function registerGmailWriteTools(
       description:
         "Create a Gmail draft, optionally as a reply inside an existing thread and optionally with attachments. Never sends — drafts are reviewed and sent by the human.\n\n" +
         "REPLIES: pass in_reply_to_message_id (from gmail_search or gmail_get_message) and Google threads the draft and adds the quoted original below your text, so do not quote it yourself. Leave `subject` out on a reply — Gmail only threads when the subject matches the parent's, so the default 'Re: <parent subject>' is the one that works.\n\n" +
-        "ATTACHMENTS, three ways. `attachment_refs` takes files by ref from anywhere the gateway reaches (staged uploads, Drive, other mails, WhatsApp, FreeAgent). Keep the refs it returns: any later change to the draft has to give the whole list again. `drive_attachments` is the same for Drive ids alone: give it Drive file ids and the gateway fetches the bytes with the Drive account's credentials and attaches them with the mail account's, so nothing passes through this conversation — no context cost, and files far larger than you could paste. Google Docs/Sheets/Slides are exported automatically (PDF, xlsx). `attachments` takes base64 inline and is for bytes you hold right here and nowhere else; it costs roughly 0.7 tokens per byte to send, so anything past a few hundred KB belongs in Drive first (drive_create_file) and then in drive_attachments. Attachments come to 10 MB at most; send a Drive link for anything larger.",
+        "ATTACHMENTS, three ways. `attachment_refs` takes files by ref from anywhere the gateway reaches (staged uploads, Drive, other mails, WhatsApp, FreeAgent). `drive_attachments` is the same for Drive ids alone: give it Drive file ids and the gateway fetches the bytes with the Drive account's credentials and attaches them with the mail account's, so nothing passes through this conversation — no context cost, and files far larger than you could paste. Google Docs/Sheets/Slides are exported automatically (PDF, xlsx). `attachments` takes base64 inline and is for bytes you hold right here and nowhere else; it costs roughly 0.7 tokens per byte to send, so anything past a few hundred KB belongs in Drive first (drive_create_file) and then in drive_attachments. Attachments come to 10 MB at most; send a Drive link for anything larger.",
       inputSchema: z.object({
         to: z.string().describe("Comma-separated recipients"),
         cc: z.string().optional(),
@@ -398,7 +404,7 @@ export function registerGmailWriteTools(
     {
       description:
         "Deprecated: prefer file_transfer (from drive:<file_id> to gmail:draft/<draft_id>). " +
-        "Attach a Drive file to a draft that already exists, without the bytes passing through this conversation — the gateway fetches the file with the Drive account's credentials and attaches it with the mail account's. The exact inverse of drive_save_gmail_attachment. Google Docs/Sheets/Slides are exported on the way out (PDF, xlsx). Only for a draft that has no attachments yet: Google drops the ones it has, so the gateway refuses instead. Find draft_id with gmail_list_drafts, file_id with drive_search. To create a draft and attach in one step, use gmail_create_draft's drive_attachments instead. Never sends.",
+        "Attach a Drive file to a draft that already exists, without the bytes passing through this conversation — the gateway fetches the file with the Drive account's credentials and attaches it with the mail account's. The exact inverse of drive_save_gmail_attachment. Google Docs/Sheets/Slides are exported on the way out (PDF, xlsx). The draft keeps the files the gateway attached before; one that may hold others is refused. Find draft_id with gmail_list_drafts, file_id with drive_search. To create a draft and attach in one step, use gmail_create_draft's drive_attachments instead. Never sends.",
       inputSchema: z.object({
         draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
         file_id: z.string().describe("Drive file id, from drive_search"),
@@ -438,7 +444,7 @@ export function registerGmailWriteTools(
       description:
         "Amend a draft that already exists — recipients, subject, body, and attachments added or removed — in place, keeping the same draft id. Never sends.\n\n" +
         "Only what you pass changes, but a field cannot be emptied. `body` replaces the whole body with plain text, including an HTML body written in the Gmail UI, so read the draft first (gmail_list_drafts) and send the full revised text, not a diff. Changing the subject of a reply can stop Gmail threading it.\n\n" +
-        "ATTACHMENTS: Google drops every attachment a draft has on any change, and does not list them, so a draft that has some is refused unless you replace them all. Do that with `attachment_refs`: every file the draft should end up with, the ones it already has included, using the refs from when they were attached (transit: refs last 7 days). Files somebody added in Gmail cannot be read back, so ask before replacing a list you did not make. To drop them all, `remove_attachments: [\"*\"]`. For a draft without attachments, `add_drive_attachments` relays Drive files server-side with no bytes passing through this conversation and is the one to reach for; `add_attachments` takes base64 inline for bytes you hold only here. 10 MB at most in all.\n\n" +
+        "ATTACHMENTS stay as they are unless you change them: the gateway keeps copies of the files it attached for as long as the draft exists, and gives them to Google again with each change. Remove by name with `remove_attachments`, add with `add_drive_attachments` (Drive files, relayed server-side), `add_attachments` (base64, for bytes you hold only here) or file_transfer to gmail:draft/<draft_id>. `attachment_refs` instead replaces the whole list with files from anywhere the gateway reaches. 10 MB at most in all. A draft that may hold files the gateway does not know, because it was edited or written in Gmail, is refused: ask the owner, never guess.\n\n" +
         "Find draft_id with gmail_list_drafts.",
       inputSchema: z.object({
         draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
@@ -450,7 +456,7 @@ export function registerGmailWriteTools(
         remove_attachments: z
           .array(z.string())
           .optional()
-          .describe('["*"] drops every attachment the draft has; nothing else is accepted'),
+          .describe('Names to remove, as gmail_list_drafts shows them (every file of that name goes); ["*"] drops them all, known or not'),
         add_attachments: INLINE_ATTACHMENTS.optional().describe(
           "Files whose bytes you already hold. Prefer add_drive_attachments for anything sizeable.",
         ),
@@ -460,6 +466,10 @@ export function registerGmailWriteTools(
         attachment_refs: ATTACHMENT_REFS.optional().describe(
           "The draft's whole attachment list, by ref: replaces everything it has. Not together with the add_ or remove_ parameters",
         ),
+        attachments_confirmed: z
+          .boolean()
+          .optional()
+          .describe("Only after a refusal said to ask, and the owner answered that the draft still has exactly the files named there"),
         account: ACCOUNT_PARAM,
         drive_account: ACCOUNT_PARAM,
       }),
@@ -476,6 +486,7 @@ export function registerGmailWriteTools(
       add_attachments,
       add_drive_attachments,
       attachment_refs,
+      attachments_confirmed,
       account,
       drive_account,
     }) =>
@@ -502,6 +513,7 @@ export function registerGmailWriteTools(
           fields: { to, cc, bcc, subject, body },
           remove: toRemove,
           replace: attachment_refs !== undefined,
+          confirmed: attachments_confirmed === true,
           attachments: (budget) =>
             attachment_refs
               ? buildFromRefs(attachment_refs, files, budget)
