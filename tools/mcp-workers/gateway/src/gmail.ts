@@ -36,10 +36,11 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     "gmail_search",
     {
       description:
-        "Search Gmail messages with the standard Gmail query syntax (from:, to:, subject:, newer_than:, has:attachment, …). Returns message summaries.",
+        "Search Gmail messages with the standard Gmail query syntax (from:, to:, subject:, newer_than:, has:attachment, …). Returns message summaries. " +
+        "Matches whole threads, so it also returns messages of a matching thread that do not match themselves: up to 5 per thread.",
       inputSchema: z.object({
         query: z.string().describe("Gmail search query"),
-        max_results: z.number().int().min(1).max(20).optional().describe("Default 10"),
+        max_results: z.number().int().min(1).max(20).optional().describe("How many threads, not messages. Default 10"),
         account: ACCOUNT_PARAM,
       }),
       annotations: READ_ONLY,
