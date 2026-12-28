@@ -5,10 +5,11 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { fetchDriveAttachment } from "./drive";
+import { exportedFilename, fetchDriveAttachment } from "./drive";
 import type { DriveMcp, GetDriveClient } from "./drivemcp";
 import { enforceCap, FILE_CAPS, FileError, readAll } from "./files/types";
-import { partialFileContext } from "./files/sources";
+import { formatRef, parseSourceRef } from "./files/refs";
+import { makeSource, partialFileContext, type FileContext } from "./files/sources";
 import { transfer } from "./files/transfer";
 import { KEEP_NONE, notOverMcp, plainAddresses, type DraftFields, type GmailMcp } from "./gmailmcp";
 import {
@@ -136,6 +137,19 @@ const DRIVE_ATTACHMENTS = z.array(
   }),
 );
 
+const ATTACHMENT_REFS = z
+  .array(
+    z.object({
+      ref: z
+        .string()
+        .describe("transit:<id>, drive:<fileId>, gmail:<messageId>/<attachmentId>, wa:<chatJid>/<messageId> or freeagent:attachment/<id>; ?account=<label> on drive: and gmail:"),
+      filename: z.string().optional().describe("Override the name the recipient sees"),
+      export_mime_type: z.string().optional().describe("Export format for Google-native files; defaults to PDF for Docs/Slides, xlsx for Sheets"),
+    }),
+  )
+  .min(1);
+
+type AttachmentRef = z.infer<typeof ATTACHMENT_REFS>[number];
 type InlineAttachment = z.infer<typeof INLINE_ATTACHMENTS>[number];
 type DriveAttachment = z.infer<typeof DRIVE_ATTACHMENTS>[number];
 
@@ -191,17 +205,54 @@ async function buildAttachments(
   return { built, totalBytes };
 }
 
+/** Fetches files by ref, one after another, within what is left of `budget`. Nothing has been written when one fails. */
+async function buildFromRefs(items: AttachmentRef[], files: FileContext, budget: number) {
+  const built: OutgoingAttachment[] = [];
+  let totalBytes = 0;
+  // All of them first: a typo in the last ref should not cost the other downloads.
+  const parsed = items.map((item) => ({ ...item, source: parseSourceRef(item.ref) }));
+  for (const item of parsed) {
+    const source = makeSource(item.source, files, {
+      cap: "googleMcp",
+      ...(item.export_mime_type !== undefined && { exportMimeType: item.export_mime_type }),
+    });
+    const { name, size } = await source.stat();
+    if (totalBytes + size > budget) {
+      // A WhatsApp stat holds the bridge's stream.
+      await source.dispose?.().catch(() => {});
+      throw new FileError(413, `"${name}" is ${size} bytes, and ${Math.max(0, budget - totalBytes)} of the draft's ${ATTACHMENT_BUDGET} are left. Send a Drive link instead.`);
+    }
+    const { meta, body } = await source.open();
+    const bytes = await readAll(body, "googleMcp", `"${name}"`);
+    totalBytes += bytes.byteLength;
+    const named = item.filename ?? meta.name;
+    built.push({
+      filename: meta.exportedFrom !== undefined ? exportedFilename(named, meta.mimeType) : named,
+      mimeType: meta.mimeType,
+      base64: bytesToBase64(bytes),
+    });
+  }
+  return { built, totalBytes, refs: parsed.map((item) => formatRef(item.source)) };
+}
+
 // ---- drafts ----
 
 /** Attachments travel inside one JSON message, so the server's bound applies as well as Gmail's. */
 const ATTACHMENT_BUDGET = FILE_CAPS.googleMcp;
 
-type BuildAttachments = (budget: number) => ReturnType<typeof buildAttachments>;
+/** Two lists in one call would leave it unclear which of them is the whole one. */
+function checkRefs(refs: AttachmentRef[] | undefined, others: number): void {
+  if (!refs) return;
+  if (others > 0) throw new FileError(400, "attachment_refs is the draft's whole list, so it cannot be combined with the other attachment parameters. Nothing was changed.");
+  if (refs.length > MAX_ATTACHMENTS) throw new FileError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
+}
+
+type BuildAttachments = (budget: number) => Promise<Awaited<ReturnType<typeof buildAttachments>> & { refs?: string[] }>;
 
 async function attachmentsFor(build: BuildAttachments) {
-  const { built, totalBytes } = await build(ATTACHMENT_BUDGET);
+  const { built, totalBytes, refs } = await build(ATTACHMENT_BUDGET);
   enforceCap(totalBytes, "googleMcp", "the attachments together");
-  return { built, totalBytes, shown: built.map((a) => ({ filename: a.filename, mimeType: a.mimeType })) };
+  return { built, totalBytes, shown: built.map((a, i) => ({ filename: a.filename, mimeType: a.mimeType, ...(refs?.[i] && { ref: refs[i] }) })) };
 }
 
 async function createDraft(
@@ -231,6 +282,8 @@ async function updateDraft(
   opts: {
     fields: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string };
     remove: string[];
+    /** `attachments` is all the draft should have. */
+    replace: boolean;
     attachments: BuildAttachments;
   },
 ) {
@@ -238,8 +291,9 @@ async function updateDraft(
   const emptied = given.filter(([, value]) => value.trim() === "").map(([name]) => name);
   // The server reads an empty value as "leave it", so this would report a change it did not make.
   if (emptied.length > 0) throw notOverMcp(`empty a draft's ${emptied.join(" or ")}`);
-  const replaceAll = opts.remove.length === 1 && opts.remove[0] === KEEP_NONE;
-  if (opts.remove.length > 0 && !replaceAll) {
+  const dropAll = opts.remove.length === 1 && opts.remove[0] === KEEP_NONE;
+  const replaceAll = dropAll || opts.replace;
+  if (opts.remove.length > 0 && !dropAll) {
     throw notOverMcp(`remove one attachment from a draft and keep the others (remove_attachments ["${KEEP_NONE}"] drops them all, and what you add in the same call is then all it has)`);
   }
   const fields: DraftFields = Object.fromEntries(
@@ -261,6 +315,8 @@ export function registerGmailWriteTools(
   server: McpServer,
   getClient: GetClient,
   getDriveClient: GetDriveClient,
+  /** What attachment_refs resolve through. */
+  files: FileContext,
 ): void {
   server.registerTool(
     "gmail_create_draft",
@@ -268,7 +324,7 @@ export function registerGmailWriteTools(
       description:
         "Create a Gmail draft, optionally as a reply inside an existing thread and optionally with attachments. Never sends — drafts are reviewed and sent by the human.\n\n" +
         "REPLIES: pass in_reply_to_message_id (from gmail_search or gmail_get_message) and Google threads the draft and adds the quoted original below your text, so do not quote it yourself. Leave `subject` out on a reply — Gmail only threads when the subject matches the parent's, so the default 'Re: <parent subject>' is the one that works.\n\n" +
-        "ATTACHMENTS, two ways. `drive_attachments` is the one to reach for: give it Drive file ids and the gateway fetches the bytes with the Drive account's credentials and attaches them with the mail account's, so nothing passes through this conversation — no context cost, and files far larger than you could paste. Google Docs/Sheets/Slides are exported automatically (PDF, xlsx). `attachments` takes base64 inline and is for bytes you hold right here and nowhere else; it costs roughly 0.7 tokens per byte to send, so anything past a few hundred KB belongs in Drive first (drive_create_file) and then in drive_attachments. Attachments come to 10 MB at most; send a Drive link for anything larger.",
+        "ATTACHMENTS, three ways. `attachment_refs` takes files by ref from anywhere the gateway reaches (staged uploads, Drive, other mails, WhatsApp, FreeAgent). Keep the refs it returns: any later change to the draft has to give the whole list again. `drive_attachments` is the same for Drive ids alone: give it Drive file ids and the gateway fetches the bytes with the Drive account's credentials and attaches them with the mail account's, so nothing passes through this conversation — no context cost, and files far larger than you could paste. Google Docs/Sheets/Slides are exported automatically (PDF, xlsx). `attachments` takes base64 inline and is for bytes you hold right here and nowhere else; it costs roughly 0.7 tokens per byte to send, so anything past a few hundred KB belongs in Drive first (drive_create_file) and then in drive_attachments. Attachments come to 10 MB at most; send a Drive link for anything larger.",
       inputSchema: z.object({
         to: z.string().describe("Comma-separated recipients"),
         cc: z.string().optional(),
@@ -292,6 +348,7 @@ export function registerGmailWriteTools(
         drive_attachments: DRIVE_ATTACHMENTS
           .optional()
           .describe("Drive files to attach server-side, without their bytes entering this conversation"),
+        attachment_refs: ATTACHMENT_REFS.optional().describe("Files to attach, by ref. Not together with attachments or drive_attachments"),
         account: ACCOUNT_PARAM,
         drive_account: ACCOUNT_PARAM,
       }),
@@ -307,6 +364,7 @@ export function registerGmailWriteTools(
       in_reply_to_message_id,
       attachments,
       drive_attachments,
+      attachment_refs,
       account,
       drive_account,
     }) =>
@@ -314,6 +372,7 @@ export function registerGmailWriteTools(
         const client = await getClient(account);
         const inline = attachments ?? [];
         const fromDrive = drive_attachments ?? [];
+        checkRefs(attachment_refs, inline.length + fromDrive.length);
         if (inline.length + fromDrive.length > MAX_ATTACHMENTS) {
           throw new FileError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
         }
@@ -322,12 +381,14 @@ export function registerGmailWriteTools(
           threadId: thread_id,
           replyTo: in_reply_to_message_id,
           attachments: (budget) =>
-            buildAttachments(inline, fromDrive, {
-              getDrive: () => getDriveClient(drive_account),
-              driveAccount: drive_account,
-              budget,
-              driveParam: "drive_attachments",
-            }),
+            attachment_refs
+              ? buildFromRefs(attachment_refs, files, budget)
+              : buildAttachments(inline, fromDrive, {
+                  getDrive: () => getDriveClient(drive_account),
+                  driveAccount: drive_account,
+                  budget,
+                  driveParam: "drive_attachments",
+                }),
         });
       }),
   );
@@ -377,7 +438,7 @@ export function registerGmailWriteTools(
       description:
         "Amend a draft that already exists — recipients, subject, body, and attachments added or removed — in place, keeping the same draft id. Never sends.\n\n" +
         "Only what you pass changes, but a field cannot be emptied. `body` replaces the whole body with plain text, including an HTML body written in the Gmail UI, so read the draft first (gmail_list_drafts) and send the full revised text, not a diff. Changing the subject of a reply can stop Gmail threading it.\n\n" +
-        "ATTACHMENTS: Google drops every attachment a draft has on any change, and does not list them, so a draft that has some is refused unless you replace them all: `remove_attachments: [\"*\"]`, with every file it should end up with in the same call. `add_drive_attachments` relays Drive files server-side with no bytes passing through this conversation and is the one to reach for; `add_attachments` takes base64 inline for bytes you hold only here. 10 MB at most in all.\n\n" +
+        "ATTACHMENTS: Google drops every attachment a draft has on any change, and does not list them, so a draft that has some is refused unless you replace them all. Do that with `attachment_refs`: every file the draft should end up with, the ones it already has included, using the refs from when they were attached (transit: refs last 7 days). Files somebody added in Gmail cannot be read back, so ask before replacing a list you did not make. To drop them all, `remove_attachments: [\"*\"]`. For a draft without attachments, `add_drive_attachments` relays Drive files server-side with no bytes passing through this conversation and is the one to reach for; `add_attachments` takes base64 inline for bytes you hold only here. 10 MB at most in all.\n\n" +
         "Find draft_id with gmail_list_drafts.",
       inputSchema: z.object({
         draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
@@ -396,6 +457,9 @@ export function registerGmailWriteTools(
         add_drive_attachments: DRIVE_ATTACHMENTS.optional().describe(
           "Drive files to attach server-side, without their bytes entering this conversation",
         ),
+        attachment_refs: ATTACHMENT_REFS.optional().describe(
+          "The draft's whole attachment list, by ref: replaces everything it has. Not together with the add_ or remove_ parameters",
+        ),
         account: ACCOUNT_PARAM,
         drive_account: ACCOUNT_PARAM,
       }),
@@ -411,6 +475,7 @@ export function registerGmailWriteTools(
       remove_attachments,
       add_attachments,
       add_drive_attachments,
+      attachment_refs,
       account,
       drive_account,
     }) =>
@@ -421,12 +486,13 @@ export function registerGmailWriteTools(
         const toRemove = remove_attachments ?? [];
         const inline = add_attachments ?? [];
         const fromDrive = add_drive_attachments ?? [];
-        if ([to, cc, bcc, subject, body].every((value) => value === undefined) && toRemove.length + inline.length + fromDrive.length === 0) {
+        if ([to, cc, bcc, subject, body].every((value) => value === undefined) && toRemove.length + inline.length + fromDrive.length === 0 && !attachment_refs) {
           throw new FileError(
             400,
-            "nothing to change: pass at least one of to, cc, bcc, subject, body, remove_attachments, add_attachments, add_drive_attachments",
+            "nothing to change: pass at least one of to, cc, bcc, subject, body, remove_attachments, add_attachments, add_drive_attachments, attachment_refs",
           );
         }
+        checkRefs(attachment_refs, toRemove.length + inline.length + fromDrive.length);
         if (inline.length + fromDrive.length > MAX_ATTACHMENTS) {
           throw new FileError(400, `at most ${MAX_ATTACHMENTS} attachments per call`);
         }
@@ -435,13 +501,16 @@ export function registerGmailWriteTools(
         return updateDraft(client, draft_id, {
           fields: { to, cc, bcc, subject, body },
           remove: toRemove,
+          replace: attachment_refs !== undefined,
           attachments: (budget) =>
-            buildAttachments(inline, fromDrive, {
-              getDrive: () => getDriveClient(drive_account),
-              driveAccount: drive_account,
-              budget,
-              driveParam: "add_drive_attachments",
-            }),
+            attachment_refs
+              ? buildFromRefs(attachment_refs, files, budget)
+              : buildAttachments(inline, fromDrive, {
+                  getDrive: () => getDriveClient(drive_account),
+                  driveAccount: drive_account,
+                  budget,
+                  driveParam: "add_drive_attachments",
+                }),
         });
       }),
   );

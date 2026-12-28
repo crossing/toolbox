@@ -16,7 +16,7 @@ import { registerCalendarReadTools, registerCalendarWriteTools } from "./calenda
 import { registerDriveReadTools, registerDriveWriteTools } from "./drive";
 import type { DriveMcp } from "./drivemcp";
 import type { FileUrlMethod } from "./files/signed";
-import { registerFileReadTools, registerFileWriteTools } from "./files/tools";
+import { fileContextFor, registerFileReadTools, registerFileWriteTools } from "./files/tools";
 import type { StagingArea } from "./files/staging";
 import { registerFreeagentReadTools, registerFreeagentWriteTools } from "./freeagent";
 import type { FreeAgentClient } from "./freeagentapi";
@@ -183,6 +183,7 @@ const gmailService: ServiceDef = {
       auditedServer(server, ctx),
       (account) => ctx.gmailClient(account),
       (account) => ctx.driveClient(account),
+      fileContextFor(ctx),
     );
   },
 };

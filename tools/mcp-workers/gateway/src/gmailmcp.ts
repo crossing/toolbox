@@ -250,7 +250,7 @@ export class GmailMcp {
     throw new FileError(
       409,
       `draft "${draftId}" seems to have attachments already, and Google's MCP server would drop them on any change. Nothing was changed. ` +
-        `Either change it in Gmail, or call gmail_update_draft with remove_attachments ["${KEEP_NONE}"] and every file the draft should end up with.`,
+        "Either change it in Gmail, or call gmail_update_draft with attachment_refs listing every file the draft should end up with, the ones it already has included.",
     );
   }
 
