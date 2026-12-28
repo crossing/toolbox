@@ -372,6 +372,10 @@ What to expect:
   verification, every link shows the **"Google hasn't verified this app"**
   interstitial — Advanced → "Go to xing.works (unsafe)" is the expected path,
   not a misconfiguration.
+- **Publishing now needs a home page and a privacy policy** on an authorized
+  domain: `https://mcp.xing.works/` and `https://mcp.xing.works/privacy`
+  (`gateway/src/about.ts`). The policy says what the gateway stores and who
+  receives it; change it when that changes.
 - The app's display name is **xing.works**, which is what the consent screen
   says and what to look for when revoking per-account.
 - Never add the `cloud-platform` scope: Workspace accounts then die on Google

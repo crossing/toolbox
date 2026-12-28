@@ -30,6 +30,7 @@ import { Approvals } from "./approvals";
 import { DriveMcp } from "./drivemcp";
 import { receiveAttachmentMail } from "./attachmentmail";
 import { approvalStateCodec, askingServer } from "./chatapproval";
+import { publicPage } from "./about";
 import { vaultFor, type Env } from "./env";
 import { MailFetch } from "./mailfetch";
 import { fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
@@ -323,7 +324,7 @@ const authHandler = {
     if (url.pathname === "/manage" || url.pathname.startsWith("/manage/")) {
       return handleManage(request, env, url);
     }
-    return new Response("not found", { status: 404 });
+    return publicPage(request, url) ?? new Response("not found", { status: 404 });
   },
 };
 
