@@ -126,6 +126,13 @@ describe("reading", () => {
     expect(body.body).toMatch(/^x{20000}\n…\[truncated\]$/);
   });
 
+  it("calls a body HTML when Google hands HTML over as plain text", async () => {
+    for (const [plaintextBody, type] of [["\n<!DOCTYPE html><html>x</html>", "text/html"], ["Use <html> tags", "text/plain"]]) {
+      const { body } = await server({ get_message: () => ({ ...MESSAGE, plaintextBody }) }).call("gmail_get_message", { message_id: "FAKE-m1" });
+      expect(body).toMatchObject({ body: plaintextBody, bodyMimeType: type });
+    }
+  });
+
   it("search lists messages thread by thread, and passes on what Google left out", async () => {
     const omittedContent = { omittedReasonCounts: [{ reason: "EXTERNAL", omittedCount: 2 }] };
     const google = server({ search_threads: () => ({ threads: [{ id: "FAKE-t1", messages: [MESSAGE, { ...MESSAGE, id: "FAKE-m2" }] }], resultCountEstimate: 1, omittedContent }) });

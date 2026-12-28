@@ -73,7 +73,8 @@ function toMessage(raw: unknown, withBody: boolean) {
     ...base,
     cc: all(msg.ccRecipients),
     body: body.length > BODY_CHAR_CAP ? `${body.slice(0, BODY_CHAR_CAP)}\n…[truncated]` : body,
-    bodyMimeType: plain ? "text/plain" : body ? "text/html" : "",
+    // Google's plaintextBody can hold an HTML document.
+    bodyMimeType: !body ? "" : !plain || /^\s*(<!doctype html|<html[\s>])/i.test(plain) ? "text/html" : "text/plain",
     attachments: attachmentsOf(msg),
   };
 }
