@@ -189,7 +189,7 @@ describe("file_upload_url", () => {
     const { isError, body } = await call("file_upload_url", { name: "2026-10-03 scan.pdf", mime_type: PDF, size: 2048 });
     expect(isError).toBe(false);
     expect(body).toMatchObject({ ref: expect.stringMatching(/^transit:[0-9a-f]{32}$/), method: "PUT", max_bytes: 2048 });
-    expect(body.curl).toBe(`curl -T <path> "${body.url as string}"`);
+    expect(body.curl).toBe(`curl -sS --fail-with-body -T <path> "${body.url as string}"`);
     expect(Date.parse(body.expires_at as string)).toBeGreaterThan(Date.now());
     expect(resolved).toEqual([]);
 
@@ -226,7 +226,7 @@ describe("file_download_url", () => {
     expect(isError).toBe(false);
     expect(body).toMatchObject({ ref: "drive:FAKEfile01?account=work@example.com", name: "lease.pdf", size: 1234 });
     expect(body.staged).toBeUndefined();
-    expect(body.curl).toBe(`curl -o <path> "${body.url as string}"`);
+    expect(body.curl).toBe(`curl -sS --fail-with-body -o <path> "${body.url as string}"`);
     expect(await tokenPayload(body.url as string, "GET")).toMatchObject({
       account: "work@example.com",
       method: "GET",
