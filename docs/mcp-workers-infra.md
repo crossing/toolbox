@@ -340,10 +340,11 @@ Set it up once:
    Gmail → **Authenticate email**, generate a record, add it to the domain's DNS
    (`google._domainkey`), then press **Start authentication**. Without that,
    Google signs as `*.gappssmtp.com`, which is refused.
-2. **Senders.** Put the addresses the Gmail account sends as, comma-separated, in
-   the 1Password field that the manifest names for `mail`.
-3. **Worker.** `npm run deploy:mail`, then `scripts/op-cf-secrets.sh mail`. Until
-   the secret is there it accepts nothing.
+2. **Worker.** `npm run deploy:mail`. It accepts nothing until step 3.
+3. **Senders.** Set the addresses the Gmail account sends as, comma-separated:
+   `npx wrangler secret put ATTACHMENT_SENDERS -c mail/wrangler.jsonc`. They are
+   settings, not credentials, and are stored only on the Worker because this repo
+   is public. Deploys keep them.
 4. **Routing.** In **Email Service → Email Routing** onboard `xing.works`, then add
    `mail` under its **Settings → Subdomains**. Cloudflare adds the MX and SPF
    records. Then add a rule: `attachments@mail.xing.works` → **Send to a Worker** →
