@@ -52,7 +52,10 @@ function setup() {
     list_drafts: () => ({ drafts: [...drafts].map(([id, { messageId, body }]) => ({ id, messageId, plaintextBody: body })) }),
   };
   const kept = new DraftFiles(vault, area, ACCOUNT, () => clock.now);
-  const gmail = new GmailMcp({ callTool: async (_service: string, name: string, args: Args) => tools[name]!(args) } as never, undefined, kept);
+  const rest = {
+    read: async (id: string) => ({ attachments: find(id).attachments.map((a) => ({ filename: a.filename, size: atob(a.content).length })) }),
+  } as never;
+  const gmail = new GmailMcp({ callTool: async (_service: string, name: string, args: Args) => tools[name]!(args) } as never, undefined, kept, rest);
   const handlers = new Map<string, (args: Args) => Promise<{ content: { text: string }[]; isError?: boolean }>>();
   const register = { registerTool: (name: string, _config: unknown, handler: never) => handlers.set(name, handler) };
   const files = fakeContext({ gmail });
@@ -156,25 +159,38 @@ describe("a draft edited in Gmail since", () => {
     return { t, id };
   };
 
-  it("is not touched until the owner has said what it has", async () => {
-    const { t, id } = await edited();
+  it.each([
+    ["a file added", undefined, "hand.txt"],
+    ["a file replaced by another of the same name", [{ filename: "a.txt", content: btoa("longer than before") }], "a.txt"],
+    ["a second file of the same name", [1, 2].map(() => ({ filename: "a.txt", content: btoa("a.txt") })), "a.txt"],
+  ])("is not touched after %s, and names it", async (_what, attachments, named) => {
+    const { t, id } = await edited(attachments);
+    const before = t.has(id);
     for (const change of [{ body: "New" }, { add_attachments: [file("b.txt")] }, { remove_attachments: ["a.txt"] }]) {
       const { isError, text } = await t.call("gmail_update_draft", { draft_id: id, ...change });
       expect(isError).toBe(true);
-      expect(text).toContain('"a.txt"');
+      expect(text).toContain(`("${named}")`);
       expect(text).toContain("Ask the owner");
     }
-    expect(t.has(id)).toHaveLength(2);
+    expect(t.has(id)).toEqual(before);
     const listed = (await t.call("gmail_list_drafts", {})).body.drafts[0];
     expect(listed.attachments).toBeUndefined();
     expect(listed.attachmentsBeforeOutsideEdit).toHaveLength(1);
   });
 
-  it("is changed with the known files once they are confirmed, and is known again after", async () => {
+  it("is changed without a question while its files are the gateway's", async () => {
     const { t, id } = await edited([{ filename: "a.txt", content: btoa("a.txt") }]);
-    await t.call("gmail_update_draft", { draft_id: id, body: "New", attachments_confirmed: true });
+    expect((await t.call("gmail_update_draft", { draft_id: id, body: "New" })).isError).toBe(false);
     await t.call("gmail_update_draft", { draft_id: id, body: "Newer" });
     expect(t.has(id)).toEqual([["a.txt", "a.txt"]]);
+  });
+
+  it("does not get back a file that was removed there", async () => {
+    const t = setup();
+    const id = await t.create(file("a.txt"), file("b.txt"));
+    Object.assign(t.drafts.get(id)!, { messageId: "FAKE-elsewhere", attachments: [{ filename: "b.txt", content: btoa("b.txt") }] });
+    await t.call("gmail_update_draft", { draft_id: id, body: "New" });
+    expect(t.has(id)).toEqual([["b.txt", "b.txt"]]);
   });
 
   it("needs no question when it plainly has no files left", async () => {

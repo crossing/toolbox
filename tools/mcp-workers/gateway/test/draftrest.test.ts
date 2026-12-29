@@ -59,6 +59,7 @@ function gmail(opts: { only?: string[]; expired?: boolean; status?: number } = {
           { mimeType: "text/html", filename: "", body: { data: toBase64Url("<p>Héllo</p>") } },
         ] },
         { mimeType: "application/pdf", filename: "a.pdf", body: { attachmentId: "FAKE-a", size: 5 } },
+        { mimeType: "image/png", filename: "", body: { attachmentId: "FAKE-b", size: 7 } },
       ],
     };
     return Response.json({ id: "FAKE-d1", message: { ...message, payload } });
@@ -67,7 +68,7 @@ function gmail(opts: { only?: string[]; expired?: boolean; status?: number } = {
   // Google's server: an update puts the default sender on the draft.
   const mcp = {
     callTool: async (_service: string, name: string) => {
-      if (name === "update_draft") state.from = "Ann <default@example.test>";
+      if (name === "update_draft" || name === "create_draft") state.from = "Ann <default@example.test>";
       return { id: "FAKE-d1", messageId: state.messageId, sender: /<(.*)>/.exec(state.from)![1], raw: "RnJvbTog" };
     },
   };
@@ -99,7 +100,10 @@ describe("gmail_get_draft", () => {
       bcc: "b@example.test",
       body: "Héllo",
       bodyMimeType: "text/plain",
-      attachments: [{ filename: "a.pdf", mimeType: "application/pdf", size: 5 }],
+      attachments: [
+        { filename: "a.pdf", mimeType: "application/pdf", size: 5 },
+        { filename: "(unnamed)", mimeType: "image/png", size: 7 },
+      ],
     });
   });
 
@@ -109,6 +113,31 @@ describe("gmail_get_draft", () => {
     expect(expired.requests.map((r) => r.token)).toEqual(["Bearer old", "Bearer fresh"]);
     expect((await gmail({ status: 404 }).call("gmail_get_draft", {})).text).toContain("was not found");
     expect((await gmail({ status: 403 }).call("gmail_get_draft", {})).text).toContain("Said by Gmail");
+  });
+});
+
+describe("gmail_create_draft with a sender", () => {
+  const draft = { to: "a@example.test", subject: "S", body: "B" };
+
+  it("gives the draft that sender", async () => {
+    const t = gmail();
+    const { text } = await t.call("gmail_create_draft", { ...draft, from: "new@example.test" });
+    expect(t.state.from).toBe("Ann <new@example.test>");
+    expect(JSON.parse(text)).toMatchObject({ from: "new@example.test", message: { id: "FAKE-m2" } });
+  });
+
+  it("makes no REST call for the default sender, or for none", async () => {
+    const t = gmail();
+    await t.call("gmail_create_draft", { ...draft, from: "Default@example.test" });
+    await t.call("gmail_create_draft", draft);
+    expect(t.requests).toEqual([]);
+  });
+
+  it("reports a refused sender as a note, so that nobody creates the draft twice", async () => {
+    const { text, isError } = await gmail({ only: ["default@example.test"] }).call("gmail_create_draft", { ...draft, from: "new@example.test" });
+    expect(isError).toBe(false);
+    expect(JSON.parse(text).from).toBeUndefined();
+    expect(JSON.parse(text).senderNote).toContain("Do not create it again");
   });
 });
 

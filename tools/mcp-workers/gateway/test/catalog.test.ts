@@ -88,7 +88,6 @@ describe("gmail catalog", () => {
       "add_attachments",
       "add_drive_attachments",
       "attachment_refs",
-      "attachments_confirmed",
       "bcc",
       "body",
       "cc",
