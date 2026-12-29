@@ -182,3 +182,24 @@ describe("gmail_set_draft_from", () => {
     expect(t.requests).toEqual([]);
   });
 });
+
+describe("a draft's files", () => {
+  const part = (headers: string, data: string) => `--b\r\n${headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n${btoa(data)}\r\n`;
+  const PNG = 'Content-Type: image/png; name="p.png"\r\nContent-Disposition: attachment; filename="p.png"\r\nContent-ID: <c1>';
+  const files = (html: string, ...parts: string[]) => {
+    const raw = `From: a@example.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n${part("Content-Type: text/html", html)}${parts.join("")}--b--\r\n`;
+    const fetcher = async () => Response.json({ message: { id: "FAKE-m1", raw: toBase64Url(raw) } });
+    return new DraftRest({ token: async () => "t", invalidate: async () => "t" }, fetcher as never).files("FAKE-d1");
+  };
+
+  it("come with their bytes; Gmail's Content-ID on one does not make it part of the text", async () => {
+    const mail = 'Content-Type: message/rfc822; name="old.eml"\r\nContent-Disposition: attachment; filename="old.eml"';
+    const { messageId, files: found } = await files("<p>Hi</p>", part(PNG, "\x89PNG\x00\xff"), part(mail, "Subject: x\r\n\r\nold"));
+    expect(messageId).toBe("FAKE-m1");
+    expect(found.map((f) => [f.filename, atob(f.base64)])).toEqual([["p.png", "\x89PNG\x00\xff"], ["old.eml", "Subject: x\r\n\r\nold"]]);
+  });
+
+  it("are refused when one is a picture inside the text", async () => {
+    await expect(files('<img src="cid:c1">', part(PNG, "x"))).rejects.toThrow(/picture inside its text/);
+  });
+});

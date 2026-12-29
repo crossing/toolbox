@@ -6,18 +6,17 @@
 //   - read a draft whole or choose its From address: draftrest.ts does those two
 //     over the REST API, and nothing else may;
 //   - show a draft's attachments. An update drops every attachment it is not
-//     given again, so the gateway gives again the ones it attached itself
-//     (draftfiles.ts), and refuses when the draft may have others;
+//     given again, so the gateway keeps copies (draftfiles.ts) and gives those;
 //   - empty a field of a draft: an empty value means "keep what is there".
 
 import type { DraftAttachment, DraftFiles } from "./draftfiles";
 import { addressOf, type DraftRest, type DraftView } from "./draftrest";
 import type { StagedFile } from "./files/staging";
-import { FileError, type SinkBody } from "./files/types";
+import { enforceCap, FileError, type SinkBody } from "./files/types";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import type { MailFetch } from "./mailfetch";
 import type { KeptFile } from "./vaultstore";
-import { sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
+import { base64ByteLength, sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
 
 type Json = Record<string, unknown>;
 
@@ -321,9 +320,9 @@ export class GmailMcp {
   }
 
   /**
-   * The files a draft has, or a refusal when the gateway lacks a copy of one,
-   * as Google would drop it on any change. A draft edited in Gmail is fine
-   * while each of its files has the name and size of a copy.
+   * The files a draft has, each with a copy here: Google drops them on any
+   * change, so they must be given again. When the draft was written or edited
+   * elsewhere, the copies are taken from the draft itself first.
    */
   async draftFiles(draftId: string): Promise<KeptFile[]> {
     const row = await this.kept?.find(draftId);
@@ -333,21 +332,16 @@ export class GmailMcp {
       if (current === row.messageId) return row.files;
     }
     if (await this.isAllBody(draftId)) return [];
-    const now = this.rest && (await this.rest.read(draftId)).attachments;
-    const copies = [...(row?.files ?? [])];
-    const matched: KeptFile[] = [];
-    const unknown: string[] = [];
-    for (const { filename, size } of now ?? []) {
-      const at = copies.findIndex((file) => file.name === filename && file.size === size);
-      if (at < 0) unknown.push(`"${filename}"`);
-      else matched.push(...copies.splice(at, 1));
+    if (!this.kept || !this.rest) {
+      throw new FileError(409, `draft "${draftId}" has attachments the gateway has no copy of, and Google's MCP server would drop them on any change. Nothing was changed. Give the whole list with attachment_refs.`);
     }
-    if (now && unknown.length === 0) return matched;
-    throw new FileError(
-      409,
-      `draft "${draftId}" has attachments the gateway did not put there${unknown.length > 0 ? ` (${unknown.join(", ")})` : ""}, and Google's MCP server would drop them on any change. Nothing was changed. ` +
-        "Ask the owner: either they make the change in Gmail, or call gmail_update_draft with attachment_refs listing every file the draft should end up with, the ones it already has included.",
-    );
+    const { messageId, files } = await this.rest.files(draftId);
+    enforceCap(files.reduce((sum, file) => sum + base64ByteLength(file.base64), 0), "googleMcp", "the draft's attachments together");
+    if (files.length === 0) return [];
+    const saved = await this.kept.save(draftId, messageId, files);
+    const copied = saved && (await this.kept.find(draftId));
+    if (!copied) throw new FileError(503, "the draft's files could not be copied, and Google would drop them on any change. Nothing was changed; try again later.");
+    return copied.files;
   }
 
   /** Null when Gmail has no such draft: it was sent or deleted. */
