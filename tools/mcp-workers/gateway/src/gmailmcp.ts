@@ -11,7 +11,7 @@
 //   - empty a field of a draft: an empty value means "keep what is there".
 
 import type { DraftAttachment, DraftFiles } from "./draftfiles";
-import type { DraftRest, DraftView } from "./draftrest";
+import { addressOf, type DraftRest, type DraftView } from "./draftrest";
 import type { StagedFile } from "./files/staging";
 import { FileError, type SinkBody } from "./files/types";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
@@ -259,11 +259,43 @@ export class GmailMcp {
     return this.overRest().read(draftId);
   }
 
+  /** An address Gmail does not accept is an error, and the draft keeps the sender it had. */
   async setDraftFrom(draftId: string, address: string): Promise<DraftView> {
-    const { draft, replaced } = await this.overRest().setFrom(draftId, address);
+    const { draft, previous } = await this.putFrom(draftId, address);
+    if (addressOf(draft.from) === address.toLowerCase()) return draft;
+    // Gmail has put its default in place of the address it refused.
+    const now = previous && addressOf(draft.from) !== previous ? (await this.putFrom(draftId, previous)).draft : draft;
+    throw new FileError(
+      409,
+      `Gmail does not let this account send as "${address}": it is probably not one of its "Send mail as" addresses. The draft's sender is ${now.from}.`,
+    );
+  }
+
+  private async putFrom(draftId: string, address: string) {
+    const done = await this.overRest().setFrom(draftId, address);
     // The files are the same ones, so the gateway's copies stay good.
-    await this.kept?.follow(draftId, replaced, draft.message.id);
-    return draft;
+    await this.kept?.follow(draftId, done.replaced, done.draft.message.id);
+    return done;
+  }
+
+  private async sender(draftId: string): Promise<string> {
+    return addressOf(text((await this.call("get_draft", { draftId, messageFormat: "MINIMAL" })).sender));
+  }
+
+  /**
+   * Google's update puts the default sender back on a draft that had another.
+   * The change itself is saved by now, so trouble here is a note, not an error.
+   */
+  private async keepSender(draftId: string, before: string): Promise<{ messageId?: string; senderNote?: string }> {
+    if (!this.rest || !before) return {};
+    try {
+      if ((await this.sender(draftId)) === before) return {};
+      const { draft } = await this.putFrom(draftId, before);
+      if (addressOf(draft.from) === before) return { messageId: draft.message.id };
+    } catch (err) {
+      console.error("a draft's sender could not be put back", err instanceof Error ? err.name : "");
+    }
+    return { senderNote: `The change is saved, but the draft may no longer be from ${before}. Check it with gmail_get_draft and set it with gmail_set_draft_from.` };
   }
 
   async createDraft(fields: DraftFields & { replyToMessageId?: string }) {
@@ -336,8 +368,12 @@ export class GmailMcp {
   /** Replaces what is given and keeps the rest, except attachments: those become `keep` (from draftFiles) and the ones given. */
   async updateDraft(draftId: string, fields: DraftFields, keep: KeptFile[] = []) {
     const attachments: DraftAttachment[] = [...((await this.kept?.load(keep)) ?? []), ...(fields.attachments ?? [])];
+    const sender = this.rest ? await this.sender(draftId) : "";
     const draft = toDraft(await this.call("update_draft", { draftId, ...draftArgs({ ...fields, attachments }) }));
-    return { ...draft, ...(await this.keep(draft, attachments)) };
+    const kept = await this.keep(draft, attachments);
+    const { messageId, senderNote } = await this.keepSender(draftId, sender);
+    if (messageId) draft.message.id = messageId;
+    return { ...draft, ...kept, ...(senderNote && { senderNote }) };
   }
 
   async modifyLabels(messageId: string, add: string[], remove: string[]) {

@@ -30,7 +30,7 @@ describe("withFrom", () => {
   });
 });
 
-function gmail(opts: { ignores?: boolean; expired?: boolean; status?: number } = {}) {
+function gmail(opts: { only?: string[]; expired?: boolean; status?: number } = {}) {
   const state = { from: "Ann <old@example.test>", messageId: "FAKE-m1" };
   const requests: { method: string; url: string; token: string; body: string }[] = [];
   const raw = () => `From: ${state.from}\r\n${REST}`;
@@ -41,7 +41,8 @@ function gmail(opts: { ignores?: boolean; expired?: boolean; status?: number } =
     if (opts.expired && token === "Bearer old") return new Response("{}", { status: 401 });
     if (opts.status) return Response.json({ error: { message: "Said by Gmail" } }, { status: opts.status });
     if (init.method === "PUT") {
-      if (!opts.ignores) state.from = /^From: (.*)\r$/m.exec(body)![1]!;
+      const wanted = /^From: (.*)\r$/m.exec(body)![1]!;
+      state.from = !opts.only || opts.only.some((a) => wanted.includes(a)) ? wanted : "Ann <default@example.test>";
       state.messageId = "FAKE-m2";
       return Response.json({ id: "FAKE-d1", message: { id: state.messageId } });
     }
@@ -63,8 +64,20 @@ function gmail(opts: { ignores?: boolean; expired?: boolean; status?: number } =
     return Response.json({ id: "FAKE-d1", message: { ...message, payload } });
   };
   const followed: string[][] = [];
+  // Google's server: an update puts the default sender on the draft.
+  const mcp = {
+    callTool: async (_service: string, name: string) => {
+      if (name === "update_draft") state.from = "Ann <default@example.test>";
+      return { id: "FAKE-d1", messageId: state.messageId, sender: /<(.*)>/.exec(state.from)![1], raw: "RnJvbTog" };
+    },
+  };
   const rest = new DraftRest({ token: async () => "old", invalidate: async () => "fresh" }, fetcher as never);
-  const client = new GmailMcp({} as never, undefined, { follow: async (...args: string[]) => void followed.push(args) } as never, rest);
+  const client = new GmailMcp(mcp as never, undefined, {
+    follow: async (...args: string[]) => void followed.push(args),
+    find: async () => null,
+    load: async () => [],
+    save: async () => true,
+  } as never, rest);
   const handlers = new Map<string, (args: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }>>();
   const register = { registerTool: (name: string, _config: unknown, handler: never) => handlers.set(name, handler) };
   registerGmailReadTools(register as never, async () => client);
@@ -73,7 +86,7 @@ function gmail(opts: { ignores?: boolean; expired?: boolean; status?: number } =
     const { content, isError } = await handlers.get(name)!({ draft_id: "FAKE-d1", ...args });
     return { isError: isError === true, text: content[0]!.text };
   };
-  return { requests, followed, call };
+  return { requests, followed, state, call };
 }
 
 describe("gmail_get_draft", () => {
@@ -112,10 +125,26 @@ describe("gmail_set_draft_from", () => {
     expect(t.requests.every((r) => new URL(r.url).pathname.endsWith("/users/me/drafts/FAKE-d1"))).toBe(true);
   });
 
-  it("is an error when Gmail keeps its own choice", async () => {
-    const { text, isError } = await gmail({ ignores: true }).call("gmail_set_draft_from", { from: "new@example.test" });
+  it("is an error when Gmail refuses the address, and the old sender stays", async () => {
+    const t = gmail({ only: ["old@example.test"] });
+    const { text, isError } = await t.call("gmail_set_draft_from", { from: "new@example.test" });
     expect(isError).toBe(true);
-    expect(text).toContain("Send mail as");
+    expect(text).toContain("The draft's sender is Ann <old@example.test>");
+    expect(t.state.from).toBe("Ann <old@example.test>");
+  });
+
+  it("outlasts a later change to the draft", async () => {
+    const t = gmail();
+    const { text } = await t.call("gmail_update_draft", { body: "B" });
+    expect(t.state.from).toBe("Ann <old@example.test>");
+    expect(JSON.parse(text)).toMatchObject({ message: { id: "FAKE-m2" } });
+    expect(JSON.parse(text).senderNote).toBeUndefined();
+  });
+
+  it("says so when a change lost it for good, without calling the change a failure", async () => {
+    const { text, isError } = await gmail({ status: 500 }).call("gmail_update_draft", { body: "B" });
+    expect(isError).toBe(false);
+    expect(JSON.parse(text).senderNote).toContain("old@example.test");
   });
 
   it.each(["", "a@example.test, b@example.test", "nobody"])("refuses %j without a request", async (from) => {

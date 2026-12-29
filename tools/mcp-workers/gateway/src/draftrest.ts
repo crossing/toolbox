@@ -98,9 +98,10 @@ function headerEnd(message: Uint8Array): number {
 
 /**
  * The message with another From address, every other byte as it was. The
- * display name is kept as it is written there, encoding included.
+ * display name is kept as it is written there, encoding included. Third comes
+ * the address it had.
  */
-export function withFrom(message: Uint8Array, address: string): [string, Uint8Array] {
+export function withFrom(message: Uint8Array, address: string): [string, Uint8Array, string] {
   const end = headerEnd(message);
   // One character per byte, so an unusual header survives the round trip.
   let head = "";
@@ -109,7 +110,7 @@ export function withFrom(message: Uint8Array, address: string): [string, Uint8Ar
   const current = field.exec(head);
   const name = current ? (/^([\s\S]*?)<[^<>]*>\s*$/.exec(current[1]!)?.[1] ?? "").trim() : "";
   const line = `From: ${name ? `${name} ` : ""}<${address}>\r\n`;
-  return [current ? head.replace(field, () => line) : line + head, message.subarray(end)];
+  return [current ? head.replace(field, () => line) : line + head, message.subarray(end), current ? addressOf(current[1]!) : ""];
 }
 
 const latin1 = (value: string): Uint8Array<ArrayBuffer> => Uint8Array.from(value, (char) => char.charCodeAt(0));
@@ -151,16 +152,16 @@ export class DraftRest {
   /**
    * Saves the draft with another From address and reads it back, because Gmail
    * quietly puts its default in place of an address it may not send as.
-   * `replaced` is the message id the draft had before.
+   * `replaced` is the message id the draft had before, `previous` its sender.
    */
-  async setFrom(draftId: string, address: string): Promise<{ draft: DraftView; replaced: string }> {
+  async setFrom(draftId: string, address: string): Promise<{ draft: DraftView; replaced: string; previous: string }> {
     const before = await this.fetchDraft(draftId, "raw");
     const { id: replaced = "", threadId, raw } = before.message ?? {};
     if (!raw) throw new GoogleMcpError("Gmail did not send the draft's content. Nothing was changed.");
     if ((raw.length * 3) / 4 > REWRITE_BYTE_CAP) {
       throw new FileError(413, "the draft is too large to change its From address here. Nothing was changed; choose it in Gmail.");
     }
-    const [head, rest] = withFrom(base64UrlToBytes(raw), address);
+    const [head, rest, previous] = withFrom(base64UrlToBytes(raw), address);
     const boundary = `draft_${crypto.randomUUID()}`;
     const metadata = JSON.stringify({ id: draftId, message: { ...(threadId && { threadId }) } });
     const body = new Blob([
@@ -174,6 +175,6 @@ export class DraftRest {
       headers: { "content-type": `multipart/related; boundary=${boundary}` },
       body,
     });
-    return { draft: await this.read(draftId), replaced };
+    return { draft: await this.read(draftId), replaced, previous };
   }
 }
