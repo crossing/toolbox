@@ -3,18 +3,20 @@
 //
 //   - delete a draft, a label or a filter, or put a message in or take it out
 //     of Trash or Spam by label;
+//   - read a draft whole or choose its From address: draftrest.ts does those two
+//     over the REST API, and nothing else may;
 //   - show a draft's attachments. An update drops every attachment it is not
-//     given again, so the gateway gives again the ones it attached itself
-//     (draftfiles.ts), and refuses when the draft may have others;
+//     given again, so the gateway keeps copies (draftfiles.ts) and gives those;
 //   - empty a field of a draft: an empty value means "keep what is there".
 
 import type { DraftAttachment, DraftFiles } from "./draftfiles";
+import { addressOf, type DraftRest, type DraftView } from "./draftrest";
 import type { StagedFile } from "./files/staging";
-import { FileError, type SinkBody } from "./files/types";
+import { enforceCap, FileError, type SinkBody } from "./files/types";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import type { MailFetch } from "./mailfetch";
 import type { KeptFile } from "./vaultstore";
-import { sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
+import { base64ByteLength, sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
 
 type Json = Record<string, unknown>;
 
@@ -148,6 +150,8 @@ export class GmailMcp {
     private mail?: MailFetch,
     /** Remembers what the gateway attached to drafts; without it, any draft with attachments is refused. */
     private kept?: DraftFiles,
+    /** The two draft calls Google's MCP server lacks. */
+    private rest?: DraftRest,
   ) {}
 
   private async call(name: string, args: Json): Promise<Json> {
@@ -155,7 +159,7 @@ export class GmailMcp {
       return object(await this.client.callTool("gmail", name, args));
     } catch (err) {
       const plain = err instanceof GoogleMcpError && !(err instanceof ApprovalPendingError) && !(err instanceof GoogleApprovalRequiredError);
-      if (plain && /not (be )?found|not_found/i.test(err.message)) throw new GmailNotFoundError(err.message);
+      if (plain && /not (be )?found|not_found|because it's a draft/i.test(err.message)) throw new GmailNotFoundError(err.message);
       throw err;
     }
   }
@@ -185,7 +189,7 @@ export class GmailMcp {
     } catch (err) {
       if (!(err instanceof GmailNotFoundError)) throw err;
       throw new GmailNotFoundError(
-        `message "${messageId}" was not found in this mailbox. Message ids are per-account, and a draft's message cannot be read this way: gmail_list_drafts shows drafts with their text.`,
+        `message "${messageId}" was not found in this mailbox. Message ids are per-account, and a draft's message cannot be read this way: use gmail_get_draft with the draft's own id, from gmail_list_drafts.`,
       );
     }
   }
@@ -228,7 +232,7 @@ export class GmailMcp {
     const known = new Map((await this.kept?.list())?.map((row) => [row.draftId, row]));
     return {
       drafts: list(reply.drafts).map((raw) => {
-        const { from: _from, labelIds: _labels, snippet: _snippet, attachments: _none, id: _id, ...content } = toMessage(raw, true) as Json;
+        const { labelIds: _labels, snippet: _snippet, attachments: _none, id: _id, ...content } = toMessage(raw, true) as Json;
         const draft = toDraft(raw);
         const row = known.get(draft.id);
         return {
@@ -241,13 +245,71 @@ export class GmailMcp {
         };
       }),
       ...omitted(reply),
-      note: "`attachments` are the files the gateway put on a draft that nobody changed since. Google does not list a draft's files, so any other draft may have some too.",
+      note: "`attachments` are the files the gateway put on a draft that nobody changed since. Google does not list a draft's files, so any other draft may have some too: gmail_get_draft shows them.",
     };
   }
 
-  async createDraft(fields: DraftFields & { replyToMessageId?: string }) {
+  private overRest(): DraftRest {
+    if (!this.rest) throw notOverMcp("read a draft whole or choose its From address");
+    return this.rest;
+  }
+
+  readDraft(draftId: string): Promise<DraftView> {
+    return this.overRest().read(draftId);
+  }
+
+  /** An address Gmail does not accept is an error, and the draft keeps the sender it had. */
+  async setDraftFrom(draftId: string, address: string): Promise<DraftView> {
+    const { draft, previous } = await this.putFrom(draftId, address);
+    if (addressOf(draft.from) === address.toLowerCase()) return draft;
+    // Gmail has put its default in place of the address it refused.
+    const now = previous && addressOf(draft.from) !== previous ? (await this.putFrom(draftId, previous)).draft : draft;
+    throw new FileError(
+      409,
+      `Gmail does not let this account send as "${address}": it is probably not one of its "Send mail as" addresses. The draft's sender is ${now.from}.`,
+    );
+  }
+
+  private async putFrom(draftId: string, address: string) {
+    const done = await this.overRest().setFrom(draftId, address);
+    // The files are the same ones, so the gateway's copies stay good.
+    await this.kept?.follow(draftId, done.replaced, done.draft.message.id);
+    return done;
+  }
+
+  private async sender(draftId: string): Promise<string> {
+    return addressOf(text((await this.call("get_draft", { draftId, messageFormat: "MINIMAL" })).sender));
+  }
+
+  /**
+   * Google's update puts the default sender back on a draft that had another.
+   * The change itself is saved by now, so trouble here is a note, not an error.
+   */
+  private async keepSender(draftId: string, before: string): Promise<{ messageId?: string; senderNote?: string }> {
+    if (!this.rest || !before) return {};
+    try {
+      if ((await this.sender(draftId)) === before) return {};
+      const { draft } = await this.putFrom(draftId, before);
+      if (addressOf(draft.from) === before) return { messageId: draft.message.id };
+    } catch (err) {
+      console.error("a draft's sender could not be put back", err instanceof Error ? err.name : "");
+    }
+    return { senderNote: `The change is saved, but the draft may no longer be from ${before}. Check it with gmail_get_draft and set it with gmail_set_draft_from.` };
+  }
+
+  /** With `from`, the sender is set once the draft exists, so a refusal there is a note: a second try would make a second draft. */
+  async createDraft({ from, ...fields }: DraftFields & { replyToMessageId?: string; from?: string }) {
+    if (from) this.overRest();
     const draft = toDraft(await this.call("create_draft", draftArgs(fields)));
-    return { ...draft, ...(await this.keep(draft, fields.attachments ?? [])) };
+    const kept = await this.keep(draft, fields.attachments ?? []);
+    if (!from) return { ...draft, ...kept };
+    try {
+      if ((await this.sender(draft.id)) !== from.toLowerCase()) draft.message.id = (await this.setDraftFrom(draft.id, from)).message.id;
+      return { ...draft, ...kept, from };
+    } catch (err) {
+      const why = err instanceof FileError || err instanceof GoogleMcpError ? ` ${err.message}` : "";
+      return { ...draft, ...kept, senderNote: `The draft is saved, but not from ${from}.${why} Do not create it again; use gmail_set_draft_from.` };
+    }
   }
 
   /** Nothing to say when it worked; a note for the caller when the next change will be refused. */
@@ -257,26 +319,28 @@ export class GmailMcp {
   }
 
   /**
-   * The files a draft has, or a refusal when that cannot be known. With
-   * `ownerConfirmed`, a draft edited outside the gateway is taken to still have
-   * the files the gateway gave it.
+   * The files a draft has, each with a copy here: Google drops them on any
+   * change, so they must be given again. When the draft was written or edited
+   * elsewhere, the copies are taken from the draft itself first.
    */
-  async draftFiles(draftId: string, ownerConfirmed = false): Promise<KeptFile[]> {
+  async draftFiles(draftId: string): Promise<KeptFile[]> {
     const row = await this.kept?.find(draftId);
-    if (!row) {
-      await this.assertNoAttachments(draftId);
-      return [];
+    if (row) {
+      const current = await this.draftMessageId(draftId);
+      if (current === null) throw draftNotFound(draftId);
+      if (current === row.messageId) return row.files;
     }
-    const current = await this.draftMessageId(draftId);
-    if (current === null) throw draftNotFound(draftId);
-    if (current === row.messageId || ownerConfirmed) return row.files;
-    const names = row.files.map((file) => `"${file.name}"`).join(", ");
-    await this.assertNoAttachments(
-      draftId,
-      `draft "${draftId}" was changed outside the gateway since it attached ${names}, and Google does not say which files it has now. Nothing was changed. ` +
-        "Ask the owner whether these are still exactly its files. If so, repeat the call with attachments_confirmed: true; if not, give the whole list with attachment_refs, or have them make the change in Gmail.",
-    );
-    return [];
+    if (await this.isAllBody(draftId)) return [];
+    if (!this.kept || !this.rest) {
+      throw new FileError(409, `draft "${draftId}" has attachments the gateway has no copy of, and Google's MCP server would drop them on any change. Nothing was changed. Give the whole list with attachment_refs.`);
+    }
+    const { messageId, files } = await this.rest.files(draftId);
+    enforceCap(files.reduce((sum, file) => sum + base64ByteLength(file.base64), 0), "googleMcp", "the draft's attachments together");
+    if (files.length === 0) return [];
+    const saved = await this.kept.save(draftId, messageId, files);
+    const copied = saved && (await this.kept.find(draftId));
+    if (!copied) throw new FileError(503, "the draft's files could not be copied, and Google would drop them on any change. Nothing was changed; try again later.");
+    return copied.files;
   }
 
   /** Null when Gmail has no such draft: it was sent or deleted. */
@@ -290,33 +354,28 @@ export class GmailMcp {
   }
 
   /**
-   * Refuses unless the draft is known to have no attachments. The server only
-   * shows the raw message of a draft that is all body, which is the one way it
-   * tells the two apart.
+   * Whether a draft surely has no attachments: the server only shows the raw
+   * message of a draft that is all body.
    */
-  private async assertNoAttachments(draftId: string, refusal?: string): Promise<void> {
+  private async isAllBody(draftId: string): Promise<boolean> {
     try {
-      const reply = await this.call("get_draft", { draftId, messageFormat: "RAW" });
-      if (text(reply.raw)) return;
+      return text((await this.call("get_draft", { draftId, messageFormat: "RAW" })).raw) !== "";
     } catch (err) {
-      if (err instanceof GmailNotFoundError) {
-        throw draftNotFound(draftId);
-      }
+      if (err instanceof GmailNotFoundError) throw draftNotFound(draftId);
       if (!(err instanceof GoogleMcpError) || err instanceof ApprovalPendingError || err instanceof GoogleApprovalRequiredError) throw err;
+      return false;
     }
-    throw new FileError(
-      409,
-      refusal ??
-        `draft "${draftId}" seems to have attachments the gateway did not put there, and Google's MCP server would drop them on any change. Nothing was changed. ` +
-        "Either change it in Gmail, or call gmail_update_draft with attachment_refs listing every file the draft should end up with, the ones it already has included.",
-    );
   }
 
   /** Replaces what is given and keeps the rest, except attachments: those become `keep` (from draftFiles) and the ones given. */
   async updateDraft(draftId: string, fields: DraftFields, keep: KeptFile[] = []) {
     const attachments: DraftAttachment[] = [...((await this.kept?.load(keep)) ?? []), ...(fields.attachments ?? [])];
+    const sender = this.rest ? await this.sender(draftId) : "";
     const draft = toDraft(await this.call("update_draft", { draftId, ...draftArgs({ ...fields, attachments }) }));
-    return { ...draft, ...(await this.keep(draft, attachments)) };
+    const kept = await this.keep(draft, attachments);
+    const { messageId, senderNote } = await this.keepSender(draftId, sender);
+    if (messageId) draft.message.id = messageId;
+    return { ...draft, ...kept, ...(senderNote && { senderNote }) };
   }
 
   async modifyLabels(messageId: string, add: string[], remove: string[]) {

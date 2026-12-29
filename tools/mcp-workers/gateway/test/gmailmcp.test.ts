@@ -148,11 +148,11 @@ describe("reading", () => {
   it("drafts come with their text, and point the way when read as messages", async () => {
     const google = server({
       list_drafts: () => ({ drafts: [{ ...DRAFT, toRecipients: ["a@example.test"], subject: "S", plaintextBody: "B" }] }),
-      get_message: refuse("Gmail: Requested entity was not found."),
+      get_message: refuse("Gmail: I can't use this email message because it's a draft."),
     });
     const { body } = await google.call("gmail_list_drafts", {});
     expect(body.drafts[0]).toMatchObject({ id: "FAKE-d1", message: { id: "FAKE-dm1", threadId: "FAKE-t1" }, to: "a@example.test", subject: "S", body: "B" });
-    expect((await google.call("gmail_get_message", { message_id: "FAKE-dm1" })).text).toContain("gmail_list_drafts");
+    expect((await google.call("gmail_get_message", { message_id: "FAKE-dm1" })).text).toContain("gmail_get_draft");
   });
 
   it("reads every page of filters", async () => {
@@ -374,7 +374,7 @@ describe("a file sent to a draft", () => {
   it("is refused when the draft has attachments, or the file is too big", async () => {
     const full = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
     const first = await staged(full.gmail);
-    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments the gateway did not put there/);
+    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments the gateway has no copy of/);
     const google = server();
     const second = await staged(google.gmail, FILE_CAPS.googleMcp + 1);
     await expect(transfer(second.from, toDraft, second.ctx)).rejects.toThrow(/cap is/);

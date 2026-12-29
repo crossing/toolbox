@@ -141,7 +141,7 @@ working around it.
 ## Draft attachments
 
 A draft keeps its files when the gateway changes it. Google itself drops them on every
-change and never says what they were, so the gateway keeps copies of what it attached,
+change and never says what they were, so the gateway keeps copies of its files,
 for as long as the draft exists, and gives Google the whole set again each time.
 
 | To | Call |
@@ -154,13 +154,13 @@ for as long as the draft exists, and gives Google the whole set again each time.
 | Drop all the files | `gmail_update_draft` with `remove_attachments=["*"]` |
 
 `gmail_list_drafts` shows `attachments` for a draft whose files the gateway knows.
+`gmail_get_draft` shows the names and sizes of whatever the draft has now, and its From address.
+To send from another address, pass `from` to `gmail_create_draft`, or call
+`gmail_set_draft_from` on a draft that exists; later changes through the gateway keep it. A `senderNote` in an answer means that failed: check the draft's `from`.
 
-- **A draft written or edited in Gmail may hold files the gateway cannot see**, so a change to
-  it is refused. Ask the person, and do what they say:
-  - the files are still exactly the ones the refusal names: repeat the call with
-    `attachments_confirmed: true`;
-  - they are not: give the whole list with `attachment_refs`, or have them change it in Gmail.
-  Never confirm on your own.
+- **A draft written or edited in Gmail is no obstacle**: the gateway copies its files before it
+  changes anything. Only a picture inside the text, or more than 10 MB of files, is refused.
+  Then ask the person to make the change in Gmail.
 - Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
 - **A timeout is different: Google may still save the change.** Large files can take a minute.
   Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new

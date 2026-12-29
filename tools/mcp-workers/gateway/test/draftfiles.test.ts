@@ -52,7 +52,15 @@ function setup() {
     list_drafts: () => ({ drafts: [...drafts].map(([id, { messageId, body }]) => ({ id, messageId, plaintextBody: body })) }),
   };
   const kept = new DraftFiles(vault, area, ACCOUNT, () => clock.now);
-  const gmail = new GmailMcp({ callTool: async (_service: string, name: string, args: Args) => tools[name]!(args) } as never, undefined, kept);
+  const reads = { count: 0 };
+  const rest = {
+    files: async (id: string) => {
+      reads.count++;
+      const { messageId, attachments } = find(id);
+      return { messageId, files: attachments.map((a) => ({ filename: a.filename, mimeType: "text/plain", base64: a.content })) };
+    },
+  } as never;
+  const gmail = new GmailMcp({ callTool: async (_service: string, name: string, args: Args) => tools[name]!(args) } as never, undefined, kept, rest);
   const handlers = new Map<string, (args: Args) => Promise<{ content: { text: string }[]; isError?: boolean }>>();
   const register = { registerTool: (name: string, _config: unknown, handler: never) => handlers.set(name, handler) };
   const files = fakeContext({ gmail });
@@ -68,7 +76,7 @@ function setup() {
   const has = (id: string) => drafts.get(id)!.attachments.map((a) => [a.filename, atob(a.content)]);
   const sweep = (exists = async (_account: string, id: string) => (await gmail.draftMessageId(id)) !== null) =>
     sweepDraftFiles({ vault, area, exists, now: clock.now });
-  return { ...r2, clock, area, vault, drafts, failing, gmail, files, call, create, has, sweep };
+  return { ...r2, reads, clock, area, vault, drafts, failing, gmail, files, call, create, has, sweep };
 }
 
 describe("a draft the gateway wrote", () => {
@@ -156,25 +164,44 @@ describe("a draft edited in Gmail since", () => {
     return { t, id };
   };
 
-  it("is not touched until the owner has said what it has", async () => {
-    const { t, id } = await edited();
-    for (const change of [{ body: "New" }, { add_attachments: [file("b.txt")] }, { remove_attachments: ["a.txt"] }]) {
-      const { isError, text } = await t.call("gmail_update_draft", { draft_id: id, ...change });
-      expect(isError).toBe(true);
-      expect(text).toContain('"a.txt"');
-      expect(text).toContain("Ask the owner");
-    }
-    expect(t.has(id)).toHaveLength(2);
-    const listed = (await t.call("gmail_list_drafts", {})).body.drafts[0];
-    expect(listed.attachments).toBeUndefined();
-    expect(listed.attachmentsBeforeOutsideEdit).toHaveLength(1);
+  it.each([
+    ["a file added", undefined, ["a.txt", "a.txt"], ["hand.txt", "h"]],
+    ["a file replaced by one of the same name and size", [{ filename: "a.txt", content: btoa("A.TXT") }], ["a.txt", "A.TXT"]],
+    ["a second file of the same name", [1, 2].map((n) => ({ filename: "a.txt", content: btoa(`${n}`) })), ["a.txt", "1"], ["a.txt", "2"]],
+  ])("keeps %s, whatever is changed next", async (_what, attachments, ...files) => {
+    const { t, id } = await edited(attachments as never);
+    await t.call("gmail_update_draft", { draft_id: id, body: "New" });
+    expect(t.has(id)).toEqual(files);
+    await t.call("gmail_update_draft", { draft_id: id, add_attachments: [file("b.txt")] });
+    expect(t.has(id)).toEqual([...files, ["b.txt", "b.txt"]]);
+    // Its files are known from the first change on, and the old copies are gone.
+    expect(t.reads.count).toBe(1);
+    expect(t.objects.size).toBe(files.length + 1);
   });
 
-  it("is changed with the known files once they are confirmed, and is known again after", async () => {
-    const { t, id } = await edited([{ filename: "a.txt", content: btoa("a.txt") }]);
-    await t.call("gmail_update_draft", { draft_id: id, body: "New", attachments_confirmed: true });
-    await t.call("gmail_update_draft", { draft_id: id, body: "Newer" });
+  it("can lose a file that was added there, by name", async () => {
+    const { t, id } = await edited();
+    expect((await t.call("gmail_update_draft", { draft_id: id, remove_attachments: ["hand.txt"] })).isError).toBe(false);
     expect(t.has(id)).toEqual([["a.txt", "a.txt"]]);
+  });
+
+  it("is not touched when its files are too large, or cannot be copied", async () => {
+    const big = await edited([{ filename: "big", content: btoa("x".repeat(10 * 1024 * 1024 + 1)) }]);
+    const { text } = await big.t.call("gmail_update_draft", { draft_id: big.id, body: "New" });
+    expect(text).toContain("cap is");
+    expect(big.t.has(big.id)[0]![0]).toBe("big");
+    const { t, id } = await edited();
+    t.bucket.put = async () => Promise.reject(new Error("R2 is down"));
+    expect((await t.call("gmail_update_draft", { draft_id: id, body: "New" })).text).toContain("Nothing was changed");
+    expect(t.has(id)).toHaveLength(2);
+  });
+
+  it("does not get back a file that was removed there", async () => {
+    const t = setup();
+    const id = await t.create(file("a.txt"), file("b.txt"));
+    Object.assign(t.drafts.get(id)!, { messageId: "FAKE-elsewhere", attachments: [{ filename: "b.txt", content: btoa("b.txt") }] });
+    await t.call("gmail_update_draft", { draft_id: id, body: "New" });
+    expect(t.has(id)).toEqual([["b.txt", "b.txt"]]);
   });
 
   it("needs no question when it plainly has no files left", async () => {

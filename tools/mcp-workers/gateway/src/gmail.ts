@@ -86,7 +86,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
   server.registerTool(
     "gmail_list_drafts",
     {
-      description: "List Gmail drafts.",
+      description: "List Gmail drafts, with their text and From address. gmail_search and gmail_get_message do not cover drafts.",
       inputSchema: z.object({
         max_results: z.number().int().min(1).max(50).optional().describe("Default 20"),
         account: ACCOUNT_PARAM,
@@ -95,6 +95,20 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     },
     async ({ max_results, account }) =>
       run(async () => (await getClient(account)).drafts(max_results ?? 20)),
+  );
+
+  server.registerTool(
+    "gmail_get_draft",
+    {
+      description:
+        "Read one Gmail draft as it is now, edits made in Gmail included: From, recipients, subject, body, and the names and sizes of its attachments (not their bytes).",
+      inputSchema: z.object({
+        draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
+        account: ACCOUNT_PARAM,
+      }),
+      annotations: READ_ONLY,
+    },
+    async ({ draft_id, account }) => run(async () => (await getClient(account)).readDraft(draft_id)),
   );
 
   server.registerTool(
@@ -259,7 +273,7 @@ async function attachmentsFor(build: BuildAttachments, keep: { size: number }[] 
 
 async function createDraft(
   client: GmailMcp,
-  opts: { fields: DraftFields; threadId?: string; replyTo?: string; attachments: BuildAttachments },
+  opts: { from?: string; fields: DraftFields; threadId?: string; replyTo?: string; attachments: BuildAttachments },
 ) {
   const { fields, threadId, replyTo } = opts;
   if (threadId && !replyTo) {
@@ -274,8 +288,14 @@ async function createDraft(
   }
   if (fields.subject === undefined) throw new FileError(400, "subject is required unless in_reply_to_message_id is given");
   const { built, totalBytes, shown } = await attachmentsFor(opts.attachments);
-  const draft = await client.createDraft({ ...fields, attachments: built, ...(replyTo && { replyToMessageId: replyTo }) });
+  const draft = await client.createDraft({ ...fields, from: opts.from, attachments: built, ...(replyTo && { replyToMessageId: replyTo }) });
   return { ...draft, threadId: draft.message.threadId, attachments: shown, attachmentBytes: totalBytes };
+}
+
+function oneAddress(from: string): string {
+  const [address, ...more] = plainAddresses(from);
+  if (!address || more.length > 0) throw new FileError(400, "from takes exactly one address");
+  return address;
 }
 
 async function updateDraft(
@@ -286,8 +306,6 @@ async function updateDraft(
     remove: string[];
     /** `attachments` is all the draft should have. */
     replace: boolean;
-    /** The owner says a draft edited elsewhere still has the files the gateway gave it. */
-    confirmed: boolean;
     attachments: BuildAttachments;
   },
 ) {
@@ -300,7 +318,7 @@ async function updateDraft(
   const fields: DraftFields = Object.fromEntries(
     given.map(([name, value]) => [name, name === "subject" || name === "body" ? value : plainAddresses(value)]),
   );
-  const known = replaceAll ? [] : await client.draftFiles(draftId, opts.confirmed);
+  const known = replaceAll ? [] : await client.draftFiles(draftId);
   const missing = dropAll ? [] : opts.remove.filter((name) => !known.some((file) => file.name === name));
   if (missing.length > 0) {
     const has = known.map((file) => `"${file.name}"`).join(", ") || "none";
@@ -332,6 +350,10 @@ export function registerGmailWriteTools(
         "REPLIES: pass in_reply_to_message_id (from gmail_search or gmail_get_message) and Google threads the draft and adds the quoted original below your text, so do not quote it yourself. Leave `subject` out on a reply — Gmail only threads when the subject matches the parent's, so the default 'Re: <parent subject>' is the one that works.\n\n" +
         "ATTACHMENTS, three ways. `attachment_refs` takes files by ref from anywhere the gateway reaches (staged uploads, Drive, other mails, WhatsApp, FreeAgent). `drive_attachments` is the same for Drive ids alone: give it Drive file ids and the gateway fetches the bytes with the Drive account's credentials and attaches them with the mail account's, so nothing passes through this conversation — no context cost, and files far larger than you could paste. Google Docs/Sheets/Slides are exported automatically (PDF, xlsx). `attachments` takes base64 inline and is for bytes you hold right here and nowhere else; it costs roughly 0.7 tokens per byte to send, so anything past a few hundred KB belongs in Drive first (drive_create_file) and then in drive_attachments. Attachments come to 10 MB at most; send a Drive link for anything larger.",
       inputSchema: z.object({
+        from: z
+          .string()
+          .optional()
+          .describe("Address to send from, without a name: the account's own or one of its \"Send mail as\" addresses. Gmail's default if left out"),
         to: z.string().describe("Comma-separated recipients"),
         cc: z.string().optional(),
         bcc: z.string().optional(),
@@ -361,6 +383,7 @@ export function registerGmailWriteTools(
       annotations: WRITE,
     },
     async ({
+      from,
       to,
       cc,
       bcc,
@@ -383,6 +406,7 @@ export function registerGmailWriteTools(
           throw new FileError(400, `at most ${MAX_ATTACHMENTS} attachments per draft`);
         }
         return createDraft(client, {
+          from: from === undefined ? undefined : oneAddress(from),
           fields: { to: plainAddresses(to), ...(cc && { cc: plainAddresses(cc) }), ...(bcc && { bcc: plainAddresses(bcc) }), subject, body },
           threadId: thread_id,
           replyTo: in_reply_to_message_id,
@@ -444,7 +468,7 @@ export function registerGmailWriteTools(
       description:
         "Amend a draft that already exists — recipients, subject, body, and attachments added or removed — in place, keeping the same draft id. Never sends.\n\n" +
         "Only what you pass changes, but a field cannot be emptied. `body` replaces the whole body with plain text, including an HTML body written in the Gmail UI, so read the draft first (gmail_list_drafts) and send the full revised text, not a diff. Changing the subject of a reply can stop Gmail threading it.\n\n" +
-        "ATTACHMENTS stay as they are unless you change them: the gateway keeps copies of the files it attached for as long as the draft exists, and gives them to Google again with each change. Remove by name with `remove_attachments`, add with `add_drive_attachments` (Drive files, relayed server-side), `add_attachments` (base64, for bytes you hold only here) or file_transfer to gmail:draft/<draft_id>. `attachment_refs` instead replaces the whole list with files from anywhere the gateway reaches. 10 MB at most in all. A draft that may hold files the gateway does not know, because it was edited or written in Gmail, is refused: ask the owner, never guess.\n\n" +
+        "ATTACHMENTS stay as they are unless you change them: the gateway keeps copies of its files for as long as the draft exists, and gives them to Google again with each change. Remove by name with `remove_attachments`, add with `add_drive_attachments` (Drive files, relayed server-side), `add_attachments` (base64, for bytes you hold only here) or file_transfer to gmail:draft/<draft_id>. `attachment_refs` instead replaces the whole list with files from anywhere the gateway reaches. 10 MB at most in all. Files somebody added in Gmail are kept too. A draft with a picture inside its text is refused, as the change would break it.\n\n" +
         "Find draft_id with gmail_list_drafts.",
       inputSchema: z.object({
         draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
@@ -466,10 +490,6 @@ export function registerGmailWriteTools(
         attachment_refs: ATTACHMENT_REFS.optional().describe(
           "The draft's whole attachment list, by ref: replaces everything it has. Not together with the add_ or remove_ parameters",
         ),
-        attachments_confirmed: z
-          .boolean()
-          .optional()
-          .describe("Only after a refusal said to ask, and the owner answered that the draft still has exactly the files named there"),
         account: ACCOUNT_PARAM,
         drive_account: ACCOUNT_PARAM,
       }),
@@ -486,7 +506,6 @@ export function registerGmailWriteTools(
       add_attachments,
       add_drive_attachments,
       attachment_refs,
-      attachments_confirmed,
       account,
       drive_account,
     }) =>
@@ -513,7 +532,6 @@ export function registerGmailWriteTools(
           fields: { to, cc, bcc, subject, body },
           remove: toRemove,
           replace: attachment_refs !== undefined,
-          confirmed: attachments_confirmed === true,
           attachments: (budget) =>
             attachment_refs
               ? buildFromRefs(attachment_refs, files, budget)
@@ -524,6 +542,29 @@ export function registerGmailWriteTools(
                   driveParam: "add_drive_attachments",
                 }),
         });
+      }),
+  );
+
+  server.registerTool(
+    "gmail_set_draft_from",
+    {
+      description:
+        "Choose the address a draft will be sent from. Changes nothing else about the draft and never sends. " +
+        "The address must be the account's own or one of its \"Send mail as\" addresses in Gmail. A new draft starts with Gmail's default address. " +
+        "Later changes made through the gateway keep the address.",
+      inputSchema: z.object({
+        draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
+        from: z.string().describe("The address alone, without a name"),
+        account: ACCOUNT_PARAM,
+      }),
+      annotations: WRITE,
+    },
+    async ({ draft_id, from, account }) =>
+      run(async () => {
+        const address = oneAddress(from);
+        const draft = await (await getClient(account)).setDraftFrom(draft_id, address);
+        const { body: _body, ...rest } = draft;
+        return rest;
       }),
   );
 
