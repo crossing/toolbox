@@ -22,7 +22,7 @@ async function catalog() {
   const server = new McpServer({ name: "probe", version: "0" });
   const stub = (async () => ({}) as never) as never;
   registerGmailReadTools(server, stub);
-  registerGmailWriteTools(server, stub, stub);
+  registerGmailWriteTools(server, stub, stub, {} as never);
   // The same path tools/list takes.
   const listed = await (
     server.server as unknown as {
@@ -38,7 +38,6 @@ describe("gmail catalog", () => {
     expect([...tools.keys()]).toContain("gmail_create_draft");
     expect([...tools.keys()]).toContain("gmail_attach_drive_file");
     expect([...tools.keys()]).toContain("gmail_update_draft");
-    expect([...tools.keys()]).toContain("gmail_delete_draft");
     // The guarantee, asserted rather than assumed.
     expect([...tools.keys()].filter((n) => /send/i.test(n))).toEqual([]);
   });
@@ -88,6 +87,8 @@ describe("gmail catalog", () => {
       "account",
       "add_attachments",
       "add_drive_attachments",
+      "attachment_refs",
+      "attachments_confirmed",
       "bcc",
       "body",
       "cc",

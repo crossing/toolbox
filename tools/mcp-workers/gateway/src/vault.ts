@@ -24,6 +24,7 @@ import {
   type AccountInfo,
   type ApprovalRow,
   type ApprovalStatus,
+  type DraftFilesRow,
   type MailFetchRow,
   type MailFile,
   type AuditEntry,
@@ -169,6 +170,22 @@ export class UserVault extends DurableObject<Env> {
 
   dropMailFetch(codeHash: string): void {
     this.store.dropMailFetch(codeHash);
+  }
+
+  getDraftFiles(account: string, draftId: string): DraftFilesRow | null {
+    return this.store.getDraftFiles(account, draftId);
+  }
+
+  listDraftFiles(): DraftFilesRow[] {
+    return this.store.listDraftFiles();
+  }
+
+  putDraftFiles(row: DraftFilesRow): void {
+    this.store.putDraftFiles(row);
+  }
+
+  deleteDraftFiles(account: string, draftId: string): void {
+    this.store.deleteDraftFiles(account, draftId);
   }
 
   appendAudit(entry: AuditEntry): void {

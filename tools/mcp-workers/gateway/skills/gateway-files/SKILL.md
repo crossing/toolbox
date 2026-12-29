@@ -138,6 +138,36 @@ settings: code-execution network egress for chat, and the environment's network 
 for cloud Code and routines. Tell the person which surface is blocked rather than
 working around it.
 
+## Draft attachments
+
+A draft keeps its files when the gateway changes it. Google itself drops them on every
+change and never says what they were, so the gateway keeps copies of what it attached,
+for as long as the draft exists, and gives Google the whole set again each time.
+
+| To | Call |
+|---|---|
+| Create a draft with files | `gmail_create_draft` with `attachment_refs=[{ref: "transit:<a>"}, {ref: "drive:<b>", filename: "Final.pdf"}]` |
+| Add a file | `file_transfer` to `gmail:draft/<draftId>`, or `add_drive_attachments` on `gmail_update_draft` |
+| Remove a file | `gmail_update_draft` with `remove_attachments=["Final.pdf"]` |
+| Change the text only | `gmail_update_draft` with `body`; say nothing about files |
+| Replace all the files | `gmail_update_draft` with `attachment_refs`: the whole new list |
+| Drop all the files | `gmail_update_draft` with `remove_attachments=["*"]` |
+
+`gmail_list_drafts` shows `attachments` for a draft whose files the gateway knows.
+
+- **A draft written or edited in Gmail may hold files the gateway cannot see**, so a change to
+  it is refused. Ask the person, and do what they say:
+  - the files are still exactly the ones the refusal names: repeat the call with
+    `attachments_confirmed: true`;
+  - they are not: give the whole list with `attachment_refs`, or have them change it in Gmail.
+  Never confirm on your own.
+- Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
+- **A timeout is different: Google may still save the change.** Large files can take a minute.
+  Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new
+  `message.id` on the draft means the change was made. After a `gmail_create_draft`, look for
+  a draft with that subject instead.
+- The copies are deleted within a day of the draft being sent or deleted.
+
 ## `_Transit`
 
 `_Transit` is the gateway's own staging area. It is not in Drive and nobody can browse it:
@@ -159,13 +189,13 @@ A transfer over a cap is refused before any bytes move, with both numbers in the
 | Path | Ceiling | Why |
 |---|---|---|
 | Drive → Drive folder (same account) | none | server-side move or copy |
-| Any source → Drive folder | streamed | resumable upload |
+| Any other source → Drive folder | 10 MB | one base64 message to Google |
 | Any source → `_Transit` | 100 MB | keeps staging small |
-| Gmail attachment as a source | 25 MB | one base64 JSON field |
+| Gmail attachment as a source | 25 MB, encoding included | arrives by mail |
 | Google-native export | 10 MB | Drive's export limit |
 | WhatsApp media as a source | 100 MB (32 MB if the message has no size) | bridge streaming ceiling |
 | FreeAgent attachment as a source | streamed; the sink's cap applies | read from FreeAgent's storage |
-| → Gmail draft | 18 MB total, less what the draft already holds | 25 MB message after encoding |
+| → Gmail draft | 10 MB for all its files | one base64 message to Google |
 | → WhatsApp send | 5 MB | bridge send limit |
 | → FreeAgent attachment | 5 MB | conservative; base64 in JSON |
 | Signed PUT upload | 100 MB | Workers request body limit |

@@ -15,10 +15,22 @@
 // call. Only answer() replies to a prompt, and only the approvals page calls it.
 
 import { boundFetch, type Fetcher } from "@toolbox/mcp-shared";
-import type { GoogleTokenProvider } from "./googleapi";
+
+/**
+ * What the client draws access tokens from: tokencache.ts VaultTokenSource,
+ * inside the gateway. `invalidate` is optional: given the token Google just
+ * refused with a 401, it returns a fresh one.
+ */
+export interface GoogleTokenProvider {
+  token(): Promise<string>;
+  invalidate?(failed: string): Promise<string>;
+}
 
 const PROTOCOL_VERSION = "2026-07-28";
 const TIMEOUT_MS = 30_000;
+/** For a call that carries a file, either way: Gmail takes over 30 s for a 9 MB attachment. */
+const FILE_TIMEOUT_MS = 150_000;
+const FILE_BODY_CHARS = 500_000;
 const MISSING_CLIENT_CAPABILITY = -32021;
 
 export const GOOGLE_MCP_SERVERS = {
@@ -233,7 +245,7 @@ export class GoogleMcpClient {
   }
 
   private async post(url: string, title: string, name: string, body: string) {
-    const signal = AbortSignal.timeout(TIMEOUT_MS);
+    const signal = AbortSignal.timeout(body.length > FILE_BODY_CHARS || name === "download_file_content" ? FILE_TIMEOUT_MS : TIMEOUT_MS);
     const send = (token: string) =>
       this.fetcher(url, {
         method: "POST",
@@ -258,7 +270,11 @@ export class GoogleMcpClient {
         };
       } catch {
         // The request may have been acted on before the connection was lost.
-        throw new GoogleMcpError(`${title} ${signal.aborted ? "did not answer in time" : "could not be reached"}. ${UNSURE}`);
+        throw new GoogleMcpError(
+          signal.aborted
+            ? `${title} did not answer in time and may still be working on it. If this was a change, wait a minute and check whether it was made before trying again.`
+            : `${title} could not be reached. ${UNSURE}`,
+        );
       }
     };
     const token = await this.tokens.token();

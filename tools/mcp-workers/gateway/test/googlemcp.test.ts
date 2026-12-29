@@ -3,7 +3,7 @@
 // that a call is replayed only when Google cannot have run it, and that no
 // token or raw body reaches an error message.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { GoogleApprovalRequiredError, GoogleMcpClient, GoogleMcpError, parseReply } from "../src/googlemcp";
 import { asError } from "../src/toolutil";
 
@@ -63,6 +63,16 @@ describe("the request", () => {
     });
     expect(sent[0]!.body.method).toBe("tools/call");
     expect(sent[0]!.body.params).toMatchObject({ name: "list_events", arguments: { pageSize: 5 } });
+  });
+
+  it("waits longer when a file travels with the call", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const { mcp } = client((s) => ok(s, { structuredContent: {} }));
+    await mcp.callTool("gmail", "update_draft", { draftId: "FAKE-d1", body: "short" });
+    await mcp.callTool("gmail", "update_draft", { draftId: "FAKE-d1", attachments: [{ content: "A".repeat(600_000) }] });
+    await mcp.callTool("drive", "download_file_content", { fileId: "FAKE-1" });
+    expect(timeout.mock.calls.flat()).toEqual([30_000, 150_000, 150_000]);
+    timeout.mockRestore();
   });
 
   it("does not claim it can show an approval prompt", async () => {

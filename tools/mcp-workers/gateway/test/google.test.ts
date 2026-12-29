@@ -6,9 +6,9 @@ import {
   emailAllowed,
   exchangeIdentityCode,
   exchangeLinkCode,
-  GOOGLE_READ_SCOPES,
+  GOOGLE_MCP_READ_SCOPES,
   GOOGLE_TOKEN_URL,
-  GOOGLE_WRITE_SCOPES,
+  GOOGLE_MCP_WRITE_SCOPES,
   refreshUpstream,
   scopesAllowWrite,
   UpstreamError,
@@ -63,15 +63,15 @@ describe("exchangeIdentityCode", () => {
 
 describe("link scope sets", () => {
   it("read scopes never include write scopes or cloud-platform", () => {
-    expect(GOOGLE_READ_SCOPES.join(" ")).not.toMatch(/compose|modify|settings|auth\/drive$/);
-    expect(GOOGLE_WRITE_SCOPES.join(" ")).not.toContain("cloud-platform");
+    expect(GOOGLE_MCP_READ_SCOPES.join(" ")).not.toMatch(/compose|modify|settings|auth\/drive$/);
+    expect(GOOGLE_MCP_WRITE_SCOPES.join(" ")).not.toContain("cloud-platform");
   });
   it("write scopes are a superset of read scopes", () => {
-    for (const scope of GOOGLE_READ_SCOPES) expect(GOOGLE_WRITE_SCOPES).toContain(scope);
+    for (const scope of GOOGLE_MCP_READ_SCOPES) expect(GOOGLE_MCP_WRITE_SCOPES).toContain(scope);
   });
   it("scopesAllowWrite spots write-only scopes, ignores read-only sets", () => {
-    expect(scopesAllowWrite(GOOGLE_READ_SCOPES)).toBe(false);
-    expect(scopesAllowWrite(GOOGLE_WRITE_SCOPES)).toBe(true);
+    expect(scopesAllowWrite(GOOGLE_MCP_READ_SCOPES)).toBe(false);
+    expect(scopesAllowWrite(GOOGLE_MCP_WRITE_SCOPES)).toBe(true);
     expect(scopesAllowWrite(["https://www.googleapis.com/auth/gmail.compose"])).toBe(true);
     expect(scopesAllowWrite([])).toBe(false);
   });
@@ -84,13 +84,13 @@ describe("buildLinkRedirect", () => {
         clientId: "cid",
         redirectUri: "https://gw/callback",
         state: "l.x",
-        scopes: GOOGLE_READ_SCOPES,
+        scopes: GOOGLE_MCP_READ_SCOPES,
       }),
     );
     expect(url.origin + url.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
     expect(url.searchParams.get("access_type")).toBe("offline");
     expect(url.searchParams.get("prompt")).toBe("consent");
-    expect(url.searchParams.get("scope")).toBe(GOOGLE_READ_SCOPES.join(" "));
+    expect(url.searchParams.get("scope")).toBe(GOOGLE_MCP_READ_SCOPES.join(" "));
     expect(url.searchParams.get("state")).toBe("l.x");
   });
 });
@@ -101,7 +101,7 @@ describe("exchangeLinkCode", () => {
     clientSecret: "sec",
     code: "abc",
     redirectUri: "https://gw/callback",
-    requestedScopes: GOOGLE_READ_SCOPES,
+    requestedScopes: GOOGLE_MCP_READ_SCOPES,
   };
 
   it("returns tokens and Google's granted scopes when reported", async () => {
@@ -120,7 +120,7 @@ describe("exchangeLinkCode", () => {
   it("falls back to the requested scopes when Google omits them", async () => {
     const { fetcher } = capture(jsonResponse({ access_token: "at", refresh_token: "rt" }));
     const result = await exchangeLinkCode({ ...opts, fetcher });
-    expect(result.scopes).toEqual(GOOGLE_READ_SCOPES);
+    expect(result.scopes).toEqual(GOOGLE_MCP_READ_SCOPES);
   });
 
   it("fails loudly when Google returns no refresh token", async () => {

@@ -32,8 +32,8 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import type { DriveClient } from "./drivemcp";
-import type { GmailClient } from "./gmailmcp";
+import type { DriveMcp } from "./drivemcp";
+import type { GmailMcp } from "./gmailmcp";
 import { partialFileContext, type FileContext } from "./files/sources";
 import { transfer, type TransferResult } from "./files/transfer";
 import { ACCOUNT_PARAM, run, WRITE } from "./toolutil";
@@ -42,8 +42,8 @@ import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
 const DEPRECATED = "Deprecated: prefer file_transfer. ";
 
 export interface RelayClients {
-  gmail(account?: string): Promise<GmailClient>;
-  drive(account?: string): Promise<DriveClient>;
+  gmail(account?: string): Promise<GmailMcp>;
+  drive(account?: string): Promise<DriveMcp>;
   whatsapp(): Promise<WhatsAppBridgeApi>;
   /** Staging, so parent_id "_Transit" works as it does in file_transfer. */
   staging: FileContext["staging"];
@@ -65,7 +65,7 @@ export function registerRelayTools(server: McpServer, clients: RelayClients): vo
       description:
         DEPRECATED +
         "Same as file_transfer from gmail:<message_id>/<attachment_id> to drive:folder/<parent_id>. " +
-        "Copy a Gmail attachment straight into Drive without the bytes passing through this conversation — the gateway fetches it with the mail account's credentials and uploads it with the Drive account's. Prefer this over gmail_get_attachment + drive_create_file for anything you do not need to read: it costs no context and handles files up to 25 MB rather than 1 MB. Find message_id and attachment_id with gmail_get_message. For the opposite direction — a Drive file onto an outgoing message — use gmail_attach_drive_file, or gmail_create_draft's drive_attachments.",
+        "Copy a Gmail attachment straight into Drive without the bytes passing through this conversation — the gateway fetches it with the mail account's credentials and uploads it with the Drive account's. Prefer this over gmail_get_attachment + drive_create_file for anything you do not need to read: it costs no context and handles files up to 10 MB rather than 1 MB. Find message_id and attachment_id with gmail_get_message. For the opposite direction — a Drive file onto an outgoing message — use gmail_attach_drive_file, or gmail_create_draft's drive_attachments.",
       inputSchema: z.object({
         message_id: z.string(),
         attachment_id: z.string(),

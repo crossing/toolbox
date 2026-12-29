@@ -1,17 +1,16 @@
 // transfer(): any source to any sink, in the cheapest way the pair allows.
 //
-//   1. Drive to a Drive folder in the same account: no bytes move. Out of the
-//      old Drive `_Transit` folder the file is moved (same id), anything else
-//      copied.
+//   1. Drive to a Drive folder in the same account: no bytes move, Drive
+//      copies it.
 //   2. Otherwise stat, check the sink's cap against the size (and the sink's
 //      own precheck), then open and hand the stream to the sink. A refusal on
 //      size comes before the download, never after it — except where a size
-//      only exists once the bytes do (a Drive export, a Gmail attachment id
-//      the message no longer lists): there the sink's cap is passed down and
+//      only exists once the bytes do (a Drive export): there the sink's cap is passed down and
 //      the read stops at it. Whatever stat() opened is released on refusal.
 //
-// Filing a staged file into Drive ends its staging: once Drive reports the
-// same checksum (or, over MCP, hands back the same bytes), the staged copy is deleted and the transfer counts as a move.
+// Filing a staged file into Drive ends its staging: once Drive hands
+// back the same bytes, the staged copy is deleted and the transfer counts as a
+// move.
 //
 // Accounts are compared as given: a ref with no ?account= and one naming the
 // default account by label count as different, and fall to the streamed path.
@@ -19,10 +18,8 @@
 // accounts would fail on permissions anyway.
 
 import { exportedFilename } from "../drive";
-import { DriveMcp } from "../drivemcp";
 import { makeSink, type SinkOptions } from "./sinks";
 import { getDriveFileMeta, makeSource, type FileContext, type SourceOptions } from "./sources";
-import { findTransitFolder, isInTransit } from "./transit";
 import { enforceCap, FileError, type FileMeta, type SinkRef, type SinkResult, type SourceRef, TRANSIT_FOLDER } from "./types";
 import { formatRef } from "./refs";
 
@@ -62,12 +59,9 @@ export async function transfer(
   if (source.driveFileId && sink.fromDrive && to.kind === "drive-folder" && source.driveAccount === sinkAccount) {
     const drive = await ctx.drive(source.driveAccount);
     const raw = await getDriveFileMeta(drive, source.driveFileId, source.driveAccount);
-    // `_Transit` is the default account's alone, so a labelled source is never in it.
-    const transit = source.driveAccount === undefined && !(drive instanceof DriveMcp) ? await findTransitFolder(drive, ctx.vault) : null;
-    const inTransit = isInTransit(raw.parents, transit);
-    const meta = { name: opts.name ?? raw.name, mimeType: raw.mimeType, size: raw.size ?? 0, ...(raw.md5 && { md5: raw.md5 }) };
-    const result = await sink.fromDrive(source.driveFileId, source.driveAccount, meta, inTransit);
-    return { ...labels, ...result, mode: inTransit ? "moved" : "copied", mimeType: meta.mimeType };
+    const meta = { name: opts.name ?? raw.name, mimeType: raw.mimeType, size: raw.size ?? 0 };
+    const result = await sink.fromDrive(source.driveFileId, meta);
+    return { ...labels, ...result, mode: "copied", mimeType: meta.mimeType };
   }
 
   const stat = await source.stat();
@@ -106,10 +100,8 @@ export async function transfer(
  * (and expires by itself) whenever Drive did not confirm the bytes.
  */
 async function unstage(id: string, staged: FileMeta, landed: SinkResult, ctx: FileContext): Promise<boolean> {
-  const md5 = (landed.result as { md5Checksum?: string } | undefined)?.md5Checksum;
-  const same = landed.verified ?? (md5 && staged.md5 ? md5 === staged.md5 : undefined);
-  if (same === undefined) return false;
-  if (!same) {
+  if (landed.verified === undefined) return false;
+  if (!landed.verified) {
     throw new FileError(
       502,
       `Drive stored "${landed.name}" as ${landed.ref} with different content. Check and delete that file, then file transit:${id} again; it is still staged.`,

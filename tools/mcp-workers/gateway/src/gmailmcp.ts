@@ -1,28 +1,27 @@
-// Gmail through Google's MCP server, answering in the shapes the REST tools
-// gave. What the server cannot do is refused by name rather than half done:
+// Gmail through Google's MCP server, answering in the shapes the tools have
+// always given. What the server cannot do is refused by name rather than half done:
 //
 //   - delete a draft, a label or a filter, or put a message in or take it out
 //     of Trash or Spam by label;
 //   - show a draft's attachments. An update drops every attachment it is not
-//     given again, so a draft that has any is only changed when told to drop
-//     them all (KEEP_NONE);
+//     given again, so the gateway gives again the ones it attached itself
+//     (draftfiles.ts), and refuses when the draft may have others;
 //   - empty a field of a draft: an empty value means "keep what is there".
 
+import type { DraftAttachment, DraftFiles } from "./draftfiles";
 import type { StagedFile } from "./files/staging";
 import { FileError, type SinkBody } from "./files/types";
-import type { GoogleClient } from "./googleapi";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
 import type { MailFetch } from "./mailfetch";
+import type { KeptFile } from "./vaultstore";
 import { sanitizeHeaderValue, type OutgoingAttachment } from "./mime";
-
-export type GmailClient = GoogleClient | GmailMcp;
 
 type Json = Record<string, unknown>;
 
 /** Gmail said there is no such thing, or this mailbox does not have it. */
 export class GmailNotFoundError extends GoogleMcpError {}
 
-/** gmail_update_draft's remove_attachments value for "all of them, unseen". */
+/** gmail_update_draft's remove_attachments value for "all of them, known or not". */
 export const KEEP_NONE = "*";
 
 const BODY_CHAR_CAP = 20000;
@@ -31,9 +30,9 @@ const text = (value: unknown): string => (typeof value === "string" ? value : ""
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const object = (value: unknown): Json => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {});
 
-/** Refuses something REST could do and this server cannot. */
+/** Refuses something Gmail can do and this server cannot. */
 export function notOverMcp(what: string): FileError {
-  return new FileError(501, `this account is reached through Google's MCP server, which cannot ${what}. Nothing was changed; it can be done in Gmail itself.`);
+  return new FileError(501, `Google's MCP server cannot ${what}. Nothing was changed; it can be done in Gmail itself.`);
 }
 
 /**
@@ -116,6 +115,10 @@ function omitted(reply: Json): Json {
   return reply.omittedContent === undefined ? {} : { omittedContent: reply.omittedContent };
 }
 
+function draftNotFound(draftId: string): GmailNotFoundError {
+  return new GmailNotFoundError(`draft "${draftId}" was not found in this mailbox. Draft ids come from gmail_list_drafts and are not message ids.`);
+}
+
 const FIXED_LABELS = ["TRASH", "SPAM"];
 
 export interface DraftFields {
@@ -143,6 +146,8 @@ export class GmailMcp {
   constructor(
     private client: GoogleMcpClient,
     private mail?: MailFetch,
+    /** Remembers what the gateway attached to drafts; without it, any draft with attachments is refused. */
+    private kept?: DraftFiles,
   ) {}
 
   private async call(name: string, args: Json): Promise<Json> {
@@ -150,7 +155,7 @@ export class GmailMcp {
       return object(await this.client.callTool("gmail", name, args));
     } catch (err) {
       const plain = err instanceof GoogleMcpError && !(err instanceof ApprovalPendingError) && !(err instanceof GoogleApprovalRequiredError);
-      if (plain && /not[ _]found/i.test(err.message)) throw new GmailNotFoundError(err.message);
+      if (plain && /not (be )?found|not_found/i.test(err.message)) throw new GmailNotFoundError(err.message);
       throw err;
     }
   }
@@ -220,18 +225,68 @@ export class GmailMcp {
   /** With their text, since gmail_get_message cannot read a draft here. */
   async drafts(max: number) {
     const reply = await this.call("list_drafts", { pageSize: max, view: "DRAFT_VIEW_FULL" });
+    const known = new Map((await this.kept?.list())?.map((row) => [row.draftId, row]));
     return {
       drafts: list(reply.drafts).map((raw) => {
         const { from: _from, labelIds: _labels, snippet: _snippet, attachments: _none, id: _id, ...content } = toMessage(raw, true) as Json;
-        return { ...toDraft(raw), ...content, bcc: list(object(raw).bccRecipients).join(", ") };
+        const draft = toDraft(raw);
+        const row = known.get(draft.id);
+        return {
+          ...draft,
+          ...content,
+          bcc: list(object(raw).bccRecipients).join(", "),
+          ...(row && {
+            [row.messageId === draft.message.id ? "attachments" : "attachmentsBeforeOutsideEdit"]: row.files.map(({ name, mimeType, size }) => ({ filename: name, mimeType, size })),
+          }),
+        };
       }),
       ...omitted(reply),
-      note: "Google's server does not say whether a draft has attachments.",
+      note: "`attachments` are the files the gateway put on a draft that nobody changed since. Google does not list a draft's files, so any other draft may have some too.",
     };
   }
 
   async createDraft(fields: DraftFields & { replyToMessageId?: string }) {
-    return toDraft(await this.call("create_draft", draftArgs(fields)));
+    const draft = toDraft(await this.call("create_draft", draftArgs(fields)));
+    return { ...draft, ...(await this.keep(draft, fields.attachments ?? [])) };
+  }
+
+  /** Nothing to say when it worked; a note for the caller when the next change will be refused. */
+  private async keep(draft: ReturnType<typeof toDraft>, attachments: DraftAttachment[]): Promise<{ note?: string }> {
+    if (!this.kept || (await this.kept.save(draft.id, text(draft.message.id), attachments)) || attachments.length === 0) return {};
+    return { note: "The draft is saved, but the gateway could not keep copies of its files: to change it later, give the whole list with attachment_refs." };
+  }
+
+  /**
+   * The files a draft has, or a refusal when that cannot be known. With
+   * `ownerConfirmed`, a draft edited outside the gateway is taken to still have
+   * the files the gateway gave it.
+   */
+  async draftFiles(draftId: string, ownerConfirmed = false): Promise<KeptFile[]> {
+    const row = await this.kept?.find(draftId);
+    if (!row) {
+      await this.assertNoAttachments(draftId);
+      return [];
+    }
+    const current = await this.draftMessageId(draftId);
+    if (current === null) throw draftNotFound(draftId);
+    if (current === row.messageId || ownerConfirmed) return row.files;
+    const names = row.files.map((file) => `"${file.name}"`).join(", ");
+    await this.assertNoAttachments(
+      draftId,
+      `draft "${draftId}" was changed outside the gateway since it attached ${names}, and Google does not say which files it has now. Nothing was changed. ` +
+        "Ask the owner whether these are still exactly its files. If so, repeat the call with attachments_confirmed: true; if not, give the whole list with attachment_refs, or have them make the change in Gmail.",
+    );
+    return [];
+  }
+
+  /** Null when Gmail has no such draft: it was sent or deleted. */
+  async draftMessageId(draftId: string): Promise<string | null> {
+    try {
+      return text((await this.call("get_draft", { draftId, messageFormat: "MINIMAL" })).messageId);
+    } catch (err) {
+      if (err instanceof GmailNotFoundError) return null;
+      throw err;
+    }
   }
 
   /**
@@ -239,26 +294,29 @@ export class GmailMcp {
    * shows the raw message of a draft that is all body, which is the one way it
    * tells the two apart.
    */
-  async assertNoAttachments(draftId: string): Promise<void> {
+  private async assertNoAttachments(draftId: string, refusal?: string): Promise<void> {
     try {
       const reply = await this.call("get_draft", { draftId, messageFormat: "RAW" });
       if (text(reply.raw)) return;
     } catch (err) {
       if (err instanceof GmailNotFoundError) {
-        throw new GmailNotFoundError(`draft "${draftId}" was not found in this mailbox. Draft ids come from gmail_list_drafts and are not message ids.`);
+        throw draftNotFound(draftId);
       }
       if (!(err instanceof GoogleMcpError) || err instanceof ApprovalPendingError || err instanceof GoogleApprovalRequiredError) throw err;
     }
     throw new FileError(
       409,
-      `draft "${draftId}" seems to have attachments already, and Google's MCP server would drop them on any change. Nothing was changed. ` +
-        `Either change it in Gmail, or call gmail_update_draft with remove_attachments ["${KEEP_NONE}"] and every file the draft should end up with.`,
+      refusal ??
+        `draft "${draftId}" seems to have attachments the gateway did not put there, and Google's MCP server would drop them on any change. Nothing was changed. ` +
+        "Either change it in Gmail, or call gmail_update_draft with attachment_refs listing every file the draft should end up with, the ones it already has included.",
     );
   }
 
-  /** Replaces what is given and keeps the rest, except attachments: those become exactly the ones given. */
-  async updateDraft(draftId: string, fields: DraftFields) {
-    return toDraft(await this.call("update_draft", { draftId, ...draftArgs(fields) }));
+  /** Replaces what is given and keeps the rest, except attachments: those become `keep` (from draftFiles) and the ones given. */
+  async updateDraft(draftId: string, fields: DraftFields, keep: KeptFile[] = []) {
+    const attachments: DraftAttachment[] = [...((await this.kept?.load(keep)) ?? []), ...(fields.attachments ?? [])];
+    const draft = toDraft(await this.call("update_draft", { draftId, ...draftArgs({ ...fields, attachments }) }));
+    return { ...draft, ...(await this.keep(draft, attachments)) };
   }
 
   async modifyLabels(messageId: string, add: string[], remove: string[]) {

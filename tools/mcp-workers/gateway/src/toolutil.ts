@@ -6,7 +6,6 @@
 import { z } from "zod";
 import { FileError } from "./files/types";
 import { FreeAgentApiError, FreeAgentUpstreamError } from "./freeagentapi";
-import { GoogleApiError } from "./googleapi";
 import { ApprovalPendingError, GoogleMcpError } from "./googlemcp";
 import { UpstreamError } from "./google";
 
@@ -99,12 +98,9 @@ export class BridgeError extends Error {}
 
 export function asError(err: unknown) {
   let text: string;
-  if (err instanceof GoogleApiError && err.status === 401) {
-    text = "Google rejected the access token (401). Re-link this account on the management page.";
-  } else if (err instanceof FreeAgentApiError && err.status === 401) {
+  if (err instanceof FreeAgentApiError && err.status === 401) {
     text = "FreeAgent rejected the access token (401). Re-link this account on the management page.";
   } else if (
-    err instanceof GoogleApiError ||
     err instanceof GoogleMcpError ||
     err instanceof FreeAgentApiError ||
     err instanceof UpstreamError ||

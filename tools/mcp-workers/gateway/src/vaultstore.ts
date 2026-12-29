@@ -42,6 +42,24 @@ export interface MailFile {
   name: string;
 }
 
+/** The gateway's copy of a file it put on a draft. */
+export interface KeptFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+/** What a draft has, as of the gateway's last change to it (draftfiles.ts). */
+export interface DraftFilesRow {
+  account: string;
+  draftId: string;
+  /** The draft's message id after that change; Gmail gives a new one on every edit. */
+  messageId: string;
+  files: KeptFile[];
+  updatedAt: number;
+}
+
 /** A message forwarded to the gateway for its attachments (mailfetch.ts). */
 export interface MailFetchRow {
   /** SHA-256 of the one-time code the mail carries. */
@@ -97,8 +115,8 @@ CREATE TABLE IF NOT EXISTS audit (
   caller TEXT
 );
 -- Which linked account a *catalog service* uses, as opposed to which one its
--- account namespace defaults to. Gmail and Drive share the "google" namespace
--- but not the same mailbox: one Google link can be the mail account while
+-- account namespace defaults to. Gmail and Drive share the "google-mcp"
+-- namespace but not the same mailbox: one link can be the mail account while
 -- another is the Drive account. A row here overrides accounts.is_default for
 -- that one service; no row means "whatever the namespace defaults to".
 CREATE TABLE IF NOT EXISTS service_accounts (
@@ -106,8 +124,7 @@ CREATE TABLE IF NOT EXISTS service_accounts (
   account_service TEXT NOT NULL,
   label TEXT NOT NULL
 );
--- Small per-user values the gateway resolves once and reuses, such as the
--- Drive id of the old _Transit folder (files/transit.ts).
+-- Small per-user values the gateway sets once and reads again.
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -123,6 +140,14 @@ CREATE TABLE IF NOT EXISTS mail_fetches (
   finished_at INTEGER,
   error TEXT,
   UNIQUE (account, message_id)
+);
+CREATE TABLE IF NOT EXISTS draft_files (
+  account TEXT NOT NULL,
+  draft_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  files TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (account, draft_id)
 );
 -- Calls Google holds until the owner approves them (approvals.ts).
 CREATE TABLE IF NOT EXISTS approvals (
@@ -153,6 +178,27 @@ export class VaultStore {
     } catch {
       // already there
     }
+    this.moveGoogleServices();
+  }
+
+  /**
+   * Gmail and Drive once ran on the REST client's links. Once per vault, carry
+   * over which account each of them used, pinned or by default, so that the
+   * change of client does not also change the mailbox.
+   */
+  private moveGoogleServices(): void {
+    const done = "google.mcp-only";
+    if (this.getSetting(done)) return;
+    this.sql.exec(
+      `INSERT INTO service_accounts (service, account_service, label)
+         SELECT services.id, 'google', accounts.label
+         FROM accounts, (SELECT 'gmail' AS id UNION SELECT 'drive') AS services
+         WHERE accounts.service = 'google' AND accounts.is_default = 1
+       ON CONFLICT(service) DO NOTHING`,
+    );
+    this.sql.exec("UPDATE service_accounts SET account_service = 'google-mcp' WHERE service IN ('gmail', 'drive')");
+    this.sql.exec("DELETE FROM settings WHERE key LIKE 'google.route:%' OR key = 'files.transit:'");
+    this.setSetting(done, "1");
   }
 
   // Explicit toggles override the code-side defaults; unknown services in
@@ -316,6 +362,7 @@ export class VaultStore {
     if (service === "google-mcp") {
       this.sql.exec("DELETE FROM approvals WHERE account = ?", label);
       this.sql.exec("DELETE FROM mail_fetches WHERE account = ?", label);
+      this.sql.exec("DELETE FROM draft_files WHERE account = ?", label);
     }
     // Unlinking the default promotes the oldest remaining account so the
     // no-account-parameter path keeps working.
@@ -461,6 +508,30 @@ export class VaultStore {
     this.sql.exec("DELETE FROM mail_fetches WHERE code_hash = ?", codeHash);
   }
 
+  getDraftFiles(account: string, draftId: string): DraftFilesRow | null {
+    const rows = this.sql.exec("SELECT * FROM draft_files WHERE account = ? AND draft_id = ?", account, draftId).toArray();
+    return rows.length === 0 ? null : toDraftFiles(rows[0]!);
+  }
+
+  listDraftFiles(): DraftFilesRow[] {
+    return this.sql.exec("SELECT * FROM draft_files ORDER BY updated_at").toArray().map(toDraftFiles);
+  }
+
+  putDraftFiles(row: DraftFilesRow): void {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO draft_files (account, draft_id, message_id, files, updated_at) VALUES (?, ?, ?, ?, ?)",
+      row.account,
+      row.draftId,
+      row.messageId,
+      JSON.stringify(row.files),
+      row.updatedAt,
+    );
+  }
+
+  deleteDraftFiles(account: string, draftId: string): void {
+    this.sql.exec("DELETE FROM draft_files WHERE account = ? AND draft_id = ?", account, draftId);
+  }
+
   appendAudit(entry: AuditEntry): void {
     this.sql.exec(
       "INSERT INTO audit (ts, tool, summary, status, caller) VALUES (?, ?, ?, ?, ?)",
@@ -484,6 +555,16 @@ export class VaultStore {
         ...(typeof row.caller === "string" ? { caller: parseCaller(row.caller) } : {}),
       }));
   }
+}
+
+function toDraftFiles(row: Record<string, unknown>): DraftFilesRow {
+  return {
+    account: row.account as string,
+    draftId: row.draft_id as string,
+    messageId: row.message_id as string,
+    files: JSON.parse(row.files as string) as KeptFile[],
+    updatedAt: row.updated_at as number,
+  };
 }
 
 function toMailFetch(row: Record<string, unknown>): MailFetchRow {

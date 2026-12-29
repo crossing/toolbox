@@ -1,5 +1,4 @@
-// Attachments for accounts reached through Google's MCP server, which lists
-// them but cannot download them. It can forward a message whole, so the gateway
+// Gmail attachments. Google's MCP server lists them but cannot download them. It can forward a message whole, so the gateway
 // has it forwarded to an address of its own:
 //
 //   gmail_get_attachment / a gmail: ref
@@ -81,7 +80,7 @@ export class MailFetch {
 
   async attachment(gmail: MailForwarder, messageId: string, attachmentId: string): Promise<StagedFile> {
     if (!this.deps.address) {
-      throw new FileError(501, "attachments of this account can only be fetched by mail, and ATTACHMENT_ADDRESS is not set on this gateway");
+      throw new FileError(501, "attachments can only be fetched by mail, and ATTACHMENT_ADDRESS is not set on this gateway");
     }
     const listed = await gmail.attachments(messageId);
     // Ids can change between reads of a message; a lone attachment is unambiguous.

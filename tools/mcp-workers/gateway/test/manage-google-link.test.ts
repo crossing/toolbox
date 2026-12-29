@@ -1,13 +1,11 @@
-// Linking and unlinking a Google account through each of the two OAuth
-// clients, driven through the real /manage handlers over a real VaultStore.
-// A grant only works with the client that issued it, so what matters is that
-// the two never mix: not in the redirect, the exchange, the vault or a refresh.
+// Linking and unlinking a Google account, driven through the real /manage
+// handlers over a real VaultStore. Links are made with the MCP OAuth client; a
+// link from the older REST client can only be unlinked.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { signToken } from "../src/crypto";
+import { encryptJson, importVaultKey, signToken } from "../src/crypto";
 import type { Env } from "../src/env";
-import { GOOGLE_MCP_READ_SCOPES, GOOGLE_MCP_WRITE_SCOPES, GOOGLE_READ_SCOPES, GOOGLE_TOKEN_URL, scopesAllowWrite } from "../src/google";
-import { routeKey } from "../src/googleroute";
+import { GOOGLE_MCP_READ_SCOPES, GOOGLE_MCP_WRITE_SCOPES, GOOGLE_TOKEN_URL, scopesAllowWrite } from "../src/google";
 import { handleLinkCallback, handleManage } from "../src/manage";
 import { TokenBroker } from "../src/tokencache";
 import { VaultStore } from "../src/vaultstore";
@@ -79,7 +77,7 @@ async function finish(start: Response) {
 
 describe("linking", () => {
   it("runs the whole MCP link through the MCP client and files it under google-mcp", async () => {
-    const { redirect, response } = await finish(await post("/manage/link", { client: "mcp", write: "1" }));
+    const { redirect, response } = await finish(await post("/manage/link", { write: "1" }));
     expect(redirect.searchParams.get("client_id")).toBe("mcp-id");
     expect(redirect.searchParams.get("scope")).toBe(GOOGLE_MCP_WRITE_SCOPES.join(" "));
     expect(response.status).toBe(302);
@@ -90,46 +88,46 @@ describe("linking", () => {
   });
 
   it("asks for read scopes only without the write box", async () => {
-    const start = await post("/manage/link", { client: "mcp" });
+    const start = await post("/manage/link", {});
     expect(new URL(start.headers.get("location")!).searchParams.get("scope")).toBe(GOOGLE_MCP_READ_SCOPES.join(" "));
   });
 
-  it("leaves the existing link as it was, and beside the new one", async () => {
-    grantedScope = GOOGLE_READ_SCOPES.join(" ");
-    const { redirect } = await finish(await post("/manage/link", {}));
-    expect(redirect.searchParams.get("client_id")).toBe("rest-id");
-    expect(requests.find((r) => r.url === GOOGLE_TOKEN_URL)!.form.get("client_secret")).toBe("rest-secret");
-    const before = store.getAccount("google")!.ciphertext;
-    grantedScope = GOOGLE_MCP_WRITE_SCOPES.join(" ");
-    await finish(await post("/manage/link", { client: "mcp", write: "1" }));
+  it("leaves an old REST link where it is, marked for unlinking, and revokes it when asked", async () => {
+    const sealed = await encryptJson(await importVaultKey(env.VAULT_KEY), { refreshToken: "fake-old-rt" });
+    store.putAccount("google", OWNER, sealed, []);
+    expect(await managePage()).toContain("no longer used; unlink it");
+    await finish(await post("/manage/link", { write: "1" }));
     expect(store.listAccounts().map((a) => a.service)).toEqual(["google", "google-mcp"]);
-    expect(store.getAccount("google")!.ciphertext).toBe(before);
+    requests = [];
+    await post("/manage/accounts", { action: "unlink", service: "google", label: OWNER });
+    expect(requests.map((r) => [r.url, r.form.get("token")])).toEqual([["https://oauth2.googleapis.com/revoke", "fake-old-rt"]]);
+    expect(store.listAccounts().map((a) => a.service)).toEqual(["google-mcp"]);
   });
 
   it("refuses an account off the allowlist and revokes what it was given", async () => {
     accountEmail = "stranger@example.test";
-    const { response } = await finish(await post("/manage/link", { client: "mcp" }));
+    const { response } = await finish(await post("/manage/link", {}));
     expect(response.status).toBe(403);
     expect(store.listAccounts()).toEqual([]);
     expect(requests.at(-1)!.url).toContain("/revoke");
   });
 
   it("offers nothing while the client is not configured", async () => {
-    expect(await managePage()).toContain("Link for Google's MCP servers");
+    expect(await managePage()).toContain("Link a Google account");
     env.GOOGLE_MCP_CLIENT_SECRET = undefined;
-    expect(await managePage()).not.toContain("Link for Google's MCP servers");
-    expect((await post("/manage/link", { client: "mcp" })).status).toBe(503);
+    expect(await managePage()).not.toContain("Link a Google account");
+    expect((await post("/manage/link", {})).status).toBe(503);
   });
 
   it("needs a signed-in session", async () => {
     cookie = "";
-    expect((await post("/manage/link", { client: "mcp" })).status).toBe(401);
+    expect((await post("/manage/link", {})).status).toBe(401);
   });
 });
 
 describe("a linked MCP account", () => {
   it("refreshes with the MCP client, and says so when that client is gone", async () => {
-    await finish(await post("/manage/link", { client: "mcp", write: "1" }));
+    await finish(await post("/manage/link", { write: "1" }));
     requests = [];
     const later = () => Date.now() + 2 * 3_600_000;
     const broker = new TokenBroker(store, env, (url, init) => fetch(url, init), later);
@@ -145,7 +143,7 @@ describe("a linked MCP account", () => {
   });
 
   it("shows its access level and revokes its grant on unlink", async () => {
-    await finish(await post("/manage/link", { client: "mcp", write: "1" }));
+    await finish(await post("/manage/link", { write: "1" }));
     expect(await managePage()).toContain("read + write");
     requests = [];
     await post("/manage/accounts", { action: "unlink", service: "google-mcp", label: OWNER });
@@ -156,40 +154,5 @@ describe("a linked MCP account", () => {
   it("counts calendar.events, and nothing read-only, as write access", () => {
     expect(scopesAllowWrite(GOOGLE_MCP_READ_SCOPES)).toBe(false);
     expect(scopesAllowWrite(GOOGLE_MCP_WRITE_SCOPES)).toBe(true);
-  });
-});
-
-describe("switching Drive between REST and Google's MCP server", () => {
-  const route = (via: string, over: Record<string, string> = {}) => post("/manage/google-route", { service: "drive", label: OWNER, via, ...over });
-  const setting = () => store.getSetting(routeKey("drive", OWNER));
-
-  it("offers the switch only once the account is linked both ways, and switches back", async () => {
-    store.putAccount("google", OWNER, "sealed", GOOGLE_READ_SCOPES);
-    expect(await managePage()).not.toContain("/manage/google-route");
-    store.putAccount("google-mcp", OWNER, "sealed", GOOGLE_MCP_READ_SCOPES);
-    expect(await managePage()).toContain("Use Google&#39;s MCP server");
-    expect((await route("mcp")).status).toBe(303);
-    expect(setting()).toBe("mcp");
-    expect(await managePage()).toContain("Go back to REST");
-    await route("rest");
-    expect(setting()).toBeNull();
-  });
-
-  it("refuses to switch to a link that is missing, or that was made before Drive was asked for", async () => {
-    store.putAccount("google", OWNER, "sealed", GOOGLE_READ_SCOPES);
-    expect((await route("mcp")).status).toBe(400);
-    store.putAccount("google-mcp", OWNER, "sealed", ["https://www.googleapis.com/auth/calendar.events"]);
-    expect((await route("mcp")).status).toBe(400);
-    expect(await managePage()).toContain("re-link it for MCP");
-    expect(setting()).toBeNull();
-  });
-
-  it("refuses a service that has only one way, and anyone not signed in", async () => {
-    store.putAccount("google-mcp", OWNER, "sealed", GOOGLE_MCP_READ_SCOPES);
-    expect((await route("mcp", { service: "freeagent" })).status).toBe(400);
-    expect((await route("mcp", { service: "constructor" })).status).toBe(400);
-    cookie = "";
-    expect((await route("mcp")).status).toBe(401);
-    expect(setting()).toBeNull();
   });
 });

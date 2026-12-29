@@ -8,8 +8,9 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { McpServer } from "@modelcontextprotocol/server";
 import type { WhatsAppBridgeApi } from "@toolbox/mcp-shared";
-import { GoogleApiError } from "../src/googleapi";
 import { registerWhatsappReadTools, registerWhatsappWriteTools } from "../src/whatsapp";
+import type { DriveMcp } from "../src/drivemcp";
+import { driveServer, type Stored } from "./files-fake";
 
 const PNG_PIXEL =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -85,51 +86,21 @@ function fakeBridge(overrides: Partial<WhatsAppBridgeApi> = {}): WhatsAppBridgeA
   };
 }
 
-interface DriveCall {
-  url: string;
-  query?: unknown;
-}
-
-interface FakeDriveOptions {
-  meta?: { name?: string; mimeType?: string; size?: string };
-  bytes?: Uint8Array;
-  error?: GoogleApiError;
-}
-
 const PDF_BYTES = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52, 10]);
 const PDF_B64 = Buffer.from(PDF_BYTES).toString("base64");
 
-/** Just enough of GoogleClient for fetchDriveAttachment: metadata, then bytes. */
-function fakeDrive(opts: FakeDriveOptions = {}) {
-  const calls: DriveCall[] = [];
-  const client = {
-    async getJson(url: string, query?: unknown) {
-      calls.push({ url, query });
-      if (opts.error) throw opts.error;
-      return opts.meta ?? { name: "contract.pdf", mimeType: "application/pdf", size: String(PDF_BYTES.byteLength) };
-    },
-    async getRaw(url: string, query?: unknown) {
-      calls.push({ url, query });
-      const bytes = opts.bytes ?? PDF_BYTES;
-      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    },
-    // whatsapp_send_drive_file now goes through the file layer, which streams
-    // alt=media rather than buffering it with getRaw.
-    async getStream(url: string, query?: unknown) {
-      calls.push({ url, query });
-      return new Response(opts.bytes ?? PDF_BYTES).body!;
-    },
-  };
-  return { calls, client };
+/** Drive with contract.pdf in it as FILE1, or a file of the test's own. */
+function fakeDrive(file: Partial<Stored> = {}) {
+  return driveServer([{ id: "FILE1", title: "contract.pdf", mimeType: "application/pdf", content: String.fromCharCode(...PDF_BYTES), ...file }]);
 }
 
 async function connect(
   bridge: WhatsAppBridgeApi,
-  { write = true, drive = fakeDrive().client }: { write?: boolean; drive?: ReturnType<typeof fakeDrive>["client"] } = {},
+  { write = true, drive = fakeDrive().drive }: { write?: boolean; drive?: DriveMcp } = {},
 ) {
   const server = new McpServer({ name: "test", version: "0.0.0" });
   registerWhatsappReadTools(server, async () => bridge);
-  if (write) registerWhatsappWriteTools(server, async () => bridge, (async () => drive) as never);
+  if (write) registerWhatsappWriteTools(server, async () => bridge, async () => drive);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: "test", version: "0.0.0" });
@@ -394,7 +365,7 @@ describe("whatsapp_send_drive_file", () => {
   it("refuses without confirm, touching neither Drive nor the bridge", async () => {
     const { sends, bridge } = sendingBridge();
     const drive = fakeDrive();
-    const client = await connect(bridge, { drive: drive.client });
+    const client = await connect(bridge, { drive: drive.drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "FILE1", recipient: "447700900111", confirm: false },
@@ -408,18 +379,17 @@ describe("whatsapp_send_drive_file", () => {
   it("relays a binary file through the bridge's send path and reports what went", async () => {
     const { sends, bridge } = sendingBridge();
     const drive = fakeDrive();
-    const client = await connect(bridge, { drive: drive.client });
+    const client = await connect(bridge, { drive: drive.drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "FILE1", recipient: "447700900111", caption: "signed copy", confirm: true },
     });
     expect(result.isError).toBeFalsy();
-    // Metadata first, then alt=media — never an export for a plain PDF.
-    expect(drive.calls.map((c) => c.url)).toEqual([
-      "https://www.googleapis.com/drive/v3/files/FILE1",
-      "https://www.googleapis.com/drive/v3/files/FILE1",
+    // Metadata first, then the bytes — never an export for a plain PDF.
+    expect(drive.calls.map((c) => [c.name, c.args.exportMimeType])).toEqual([
+      ["get_file_metadata", undefined],
+      ["download_file_content", undefined],
     ]);
-    expect(drive.calls[1]!.query).toMatchObject({ alt: "media" });
     expect(sends).toEqual([["447700900111", "contract.pdf", PDF_B64, undefined, "signed copy"]]);
     const body = JSON.parse((result.content as { text: string }[])[0]!.text) as Record<string, unknown>;
     expect(body).toEqual({
@@ -433,7 +403,7 @@ describe("whatsapp_send_drive_file", () => {
 
   it("honours a caller's filename and media_type", async () => {
     const { sends, bridge } = sendingBridge();
-    const client = await connect(bridge, { drive: fakeDrive().client });
+    const client = await connect(bridge, { drive: fakeDrive().drive });
     await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: {
@@ -449,17 +419,14 @@ describe("whatsapp_send_drive_file", () => {
 
   it("exports a Google Doc to PDF and names it so the bridge picks the right mime type", async () => {
     const { sends, bridge } = sendingBridge();
-    const drive = fakeDrive({ meta: { name: "Sale Pack", mimeType: "application/vnd.google-apps.document" } });
-    const client = await connect(bridge, { drive: drive.client });
+    const drive = fakeDrive({ id: "DOC1", title: "Sale Pack", mimeType: "application/vnd.google-apps.document", content: undefined });
+    const client = await connect(bridge, { drive: drive.drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "DOC1", recipient: "447700900111", filename: "Sale Pack", confirm: true },
     });
     expect(result.isError).toBeFalsy();
-    expect(drive.calls[1]).toMatchObject({
-      url: "https://www.googleapis.com/drive/v3/files/DOC1/export",
-      query: { mimeType: "application/pdf" },
-    });
+    expect(drive.calls[1]!.args).toEqual({ fileId: "DOC1", exportMimeType: "application/pdf" });
     expect(sends[0]![1]).toBe("Sale Pack.pdf");
     const body = JSON.parse((result.content as { text: string }[])[0]!.text) as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, filename: "Sale Pack.pdf", mimeType: "application/pdf" });
@@ -467,8 +434,8 @@ describe("whatsapp_send_drive_file", () => {
 
   it("refuses a file over the 5 MB send cap on its declared size, before downloading", async () => {
     const { sends, bridge } = sendingBridge();
-    const drive = fakeDrive({ meta: { name: "video.mp4", mimeType: "video/mp4", size: String(6 * 1024 * 1024) } });
-    const client = await connect(bridge, { drive: drive.client });
+    const drive = fakeDrive({ id: "BIG1", title: "video.mp4", mimeType: "video/mp4", size: 6 * 1024 * 1024 });
+    const client = await connect(bridge, { drive: drive.drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "BIG1", recipient: "447700900111", confirm: true },
@@ -482,8 +449,8 @@ describe("whatsapp_send_drive_file", () => {
 
   it("names the Drive account when the file id is not found there", async () => {
     const { sends, bridge } = sendingBridge();
-    const drive = fakeDrive({ error: new GoogleApiError(404, "File not found") });
-    const client = await connect(bridge, { drive: drive.client });
+    const drive = fakeDrive();
+    const client = await connect(bridge, { drive: drive.drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "NOPE", recipient: "447700900111", confirm: true },
@@ -495,7 +462,7 @@ describe("whatsapp_send_drive_file", () => {
 
   it("surfaces a bridge refusal as an error result that still says what was fetched", async () => {
     const { bridge } = sendingBridge({ ok: false, detail: "no device is paired" });
-    const client = await connect(bridge, { drive: fakeDrive().client });
+    const client = await connect(bridge, { drive: fakeDrive().drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "FILE1", recipient: "447700900111", confirm: true },
@@ -511,7 +478,7 @@ describe("whatsapp_send_drive_file", () => {
         throw new Error("Durable Object reset");
       },
     });
-    const client = await connect(bridge, { drive: fakeDrive().client });
+    const client = await connect(bridge, { drive: fakeDrive().drive });
     const result = await client.callTool({
       name: "whatsapp_send_drive_file",
       arguments: { file_id: "FILE1", recipient: "447700900111", confirm: true },

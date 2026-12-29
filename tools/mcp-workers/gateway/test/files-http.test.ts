@@ -18,8 +18,6 @@ const FILES_KEY = "fake-files-url-key";
 const VAULT_KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 const USER = "owner@example.test";
 const STAGED = `transit:${"0a".repeat(16)}`;
-const SESSION = "https://upload.example.test/session?upload_id=FAKEsession01";
-const DRIVE = "https://www.googleapis.com/drive/v3/files";
 
 // The grant shards: one SQL table per shard name, shared by every harness in
 // a test, as the real "files-url-grants/<n>" Durable Objects are shared by
@@ -66,7 +64,7 @@ interface Harness {
 }
 
 async function harness(
-  opts: { driveEnabled?: boolean; filesEnabled?: boolean; allowed?: string; linked?: boolean; overMcp?: boolean; respond?: (call: Call) => Response } = {},
+  opts: { driveEnabled?: boolean; filesEnabled?: boolean; allowed?: string; linked?: boolean; tools?: Record<string, unknown>; respond?: (call: Call) => Response } = {},
 ): Promise<Harness> {
   let ciphertext = await encryptJson(await importVaultKey(VAULT_KEY), { refreshToken: "fake-refresh" });
   // The vault's token cache runs for real over this one account row, so the
@@ -83,7 +81,6 @@ async function harness(
   const vault = {
     isServiceEnabled: async (service: string) => (service === "files" ? (opts.filesEnabled ?? true) : (opts.driveEnabled ?? true)),
     getAccountForService: async () => (opts.linked === false ? null : { label: USER, ciphertext }),
-    getSetting: async () => (opts.overMcp ? "mcp" : null),
     accessToken: (service: TokenService, label: string, o?: AccessTokenOptions) => broker!.accessToken(service, label, o),
   };
   const { bucket, objects } = fakeBucket();
@@ -91,8 +88,6 @@ async function harness(
     FILES_URL_KEY: FILES_KEY,
     ALLOWED_EMAILS: opts.allowed ?? `other@example.test, ${USER.toUpperCase()}`,
     VAULT_KEY,
-    GWS_CLIENT_ID: "fake-client",
-    GWS_CLIENT_SECRET: "fake-secret",
     GOOGLE_MCP_CLIENT_ID: "fake-mcp-client",
     GOOGLE_MCP_CLIENT_SECRET: "fake-mcp-secret",
     TRANSIT_BUCKET: bucket,
@@ -107,12 +102,16 @@ async function harness(
       if (url.hostname === "oauth2.googleapis.com") {
         return Response.json({ access_token: "fake-access", expires_in: 3600 });
       }
-      if (url.searchParams.get("alt") === "media") return new Response("file bytes");
-      if (url.pathname.endsWith("/export")) return new Response("%PDF-fake");
-      if (url.pathname.endsWith("/FAKEdoc01")) {
-        return Response.json({ id: "FAKEdoc01", name: "Notes", mimeType: "application/vnd.google-apps.document" });
-      }
-      return Response.json({ id: "FAKEfile01", name: "report é.pdf", mimeType: "application/pdf", size: "10" });
+      const { id, params } = JSON.parse(c.body!) as { id: string; params: { name: string; arguments: { fileId: string } } };
+      const native = params.arguments.fileId === "FAKEdoc01";
+      const file = native
+        ? { id: "FAKEdoc01", title: "Notes", mimeType: "application/vnd.google-apps.document" }
+        : { id: "FAKEfile01", title: "report é.pdf", mimeType: "application/pdf", fileSize: "10" };
+      const tools: Record<string, unknown> = opts.tools ?? {
+        get_file_metadata: { structuredContent: file },
+        download_file_content: { structuredContent: { content: btoa(native ? "%PDF-fake" : "file bytes") } },
+      };
+      return Response.json({ jsonrpc: "2.0", id, result: tools[params.name] });
     });
   const fetcher = async (url: string, init?: RequestInit) => {
     const body = init?.body instanceof ReadableStream ? await new Response(init.body).text() : (init?.body as string | undefined);
@@ -128,6 +127,13 @@ async function token(overrides: Partial<SignRequest> = {}, now?: () => number): 
   const req: SignRequest = { userId: USER, method: "GET", target: "FAKEfile01", maxBytes: 10, ...overrides };
   return (await signToken(FILES_KEY, grantStoreFor(issuingEnv), req, now)).token;
 }
+
+/** The Drive tools called, with the export format asked for. */
+const driveCalls = (h: Harness) =>
+  h.calls
+    .filter((c) => new URL(c.url).hostname === "drivemcp.googleapis.com")
+    .map((c) => (JSON.parse(c.body!) as { params: { name: string; arguments: { exportMimeType?: string } } }).params)
+    .map(({ name, arguments: args }) => (args.exportMimeType ? `${name} ${args.exportMimeType}` : name));
 
 const url = (t: string) => fileUrl("https://mcp.example.test/", t);
 
@@ -226,7 +232,7 @@ describe("bad tokens", () => {
 });
 
 describe("GET", () => {
-  it("streams alt=media with type, length and an RFC 6266 disposition", async () => {
+  it("serves a Drive file with type, length and an RFC 6266 disposition", async () => {
     const h = await harness();
     const res = await h.call(new Request(url(await token())));
     expect(res.status).toBe(200);
@@ -235,7 +241,9 @@ describe("GET", () => {
     expect(res.headers.get("content-length")).toBe("10");
     expect(res.headers.get("content-disposition")).toBe(`attachment; filename="report _.pdf"; filename*=UTF-8''report%20%C3%A9.pdf`);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(h.calls.some((c) => c.url.includes("alt=media"))).toBe(true);
+    // One token request, and nothing but Google's MCP server besides.
+    expect(h.calls.map((c) => new URL(c.url).hostname)).toEqual(["oauth2.googleapis.com", "drivemcp.googleapis.com", "drivemcp.googleapis.com"]);
+    expect(driveCalls(h)).toEqual(["get_file_metadata", "download_file_content"]);
   });
 
   it("answers HEAD from metadata without downloading", async () => {
@@ -243,7 +251,7 @@ describe("GET", () => {
     const res = await h.call(new Request(url(await token()), { method: "HEAD" }));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-length")).toBe("10");
-    expect(h.calls.some((c) => c.url.includes("alt=media"))).toBe(false);
+    expect(driveCalls(h)).toEqual(["get_file_metadata"]);
   });
 
   it("refuses a file that has grown past the size it was signed at", async () => {
@@ -260,55 +268,16 @@ describe("GET", () => {
     expect(await res.text()).toBe("%PDF-fake");
     const csv = await h.call(new Request(url(await token({ target: "FAKEdoc01;export=text/csv", maxBytes: 0 }))));
     expect(csv.headers.get("content-type")).toBe("text/csv");
-    expect(h.calls.filter((c) => c.url.includes("/export")).at(-1)!.url).toContain("mimeType=text%2Fcsv");
+    expect(driveCalls(h).at(-1)).toBe("download_file_content text/csv");
   });
 
-  it("maps a Drive 404 to 404 and other Drive failures to 502, never relaying Google's body", async () => {
-    const leak = `see ${SESSION}`;
-    for (const [status, expected] of [
-      [404, 404],
-      [500, 502],
-    ] as const) {
-      const h = await harness({
-        respond: (c) =>
-          c.url.includes("oauth2")
-            ? Response.json({ access_token: "fake-access", expires_in: 3600 })
-            : Response.json({ error: { message: leak } }, { status }),
-      });
+  it("404s a missing file and 502s any other refusal, without Google's words", async () => {
+    for (const [text, status] of [["File not found: secret", 404], ["secret trouble", 502]] as const) {
+      const h = await harness({ tools: { get_file_metadata: { isError: true, content: [{ type: "text", text }] } } });
       const res = await h.call(new Request(url(await token())));
-      expect(res.status).toBe(expected);
-      expect(await res.text()).not.toContain("upload_id");
+      expect(res.status).toBe(status);
+      expect(await res.text()).not.toContain("secret");
     }
-  });
-
-  describe("for an account reached through Google's MCP server", () => {
-    const overMcp = (tools: Record<string, unknown>) =>
-      harness({
-        overMcp: true,
-        respond: (c) => {
-          if (c.url.includes("oauth2")) return Response.json({ access_token: "fake-access", expires_in: 3600 });
-          const request = JSON.parse(c.body!) as { id: string; params: { name: string } };
-          return Response.json({ jsonrpc: "2.0", id: request.id, result: tools[request.params.name] });
-        },
-      });
-    const file = { structuredContent: { id: "FAKEfile01", title: "a.pdf", mimeType: "application/pdf", fileSize: "4" } };
-
-    it("serves the file from the MCP server, with no REST call", async () => {
-      const h = await overMcp({ get_file_metadata: file, download_file_content: { structuredContent: { content: btoa("%PDF") } } });
-      const res = await h.call(new Request(url(await token())));
-      expect([res.status, await res.text(), res.headers.get("content-length")]).toEqual([200, "%PDF", "4"]);
-      expect(h.calls.map((c) => new URL(c.url).hostname)).toEqual(["oauth2.googleapis.com", "drivemcp.googleapis.com", "drivemcp.googleapis.com"]);
-    });
-
-    it("404s a missing file and 502s any other refusal, without Google's words", async () => {
-      const refusal = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
-      for (const [text, status] of [["File not found: secret", 404], ["secret trouble", 502]] as const) {
-        const h = await overMcp({ get_file_metadata: refusal(text) });
-        const res = await h.call(new Request(url(await token())));
-        expect(res.status).toBe(status);
-        expect(await res.text()).not.toContain("secret");
-      }
-    });
   });
 
   it("serves a staged file with Drive switched off and no account linked", async () => {
@@ -467,10 +436,8 @@ describe("contentDisposition", () => {
 describe("pinDriveAccount", () => {
   const vault = (labels: Record<string, string>, fallback: string | null) => ({
     calls: [] as (string | undefined)[],
-    getSetting: () => null,
     getAccountForService(accountService: string, service: string, label?: string) {
-      expect(service).toBe("drive");
-      if (accountService === "google-mcp") return null;
+      expect([accountService, service]).toEqual(["google-mcp", "drive"]);
       this.calls.push(label);
       if (label !== undefined) return labels[label] ? { label } : null;
       return fallback ? { label: fallback } : null;
