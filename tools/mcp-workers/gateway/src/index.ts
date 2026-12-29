@@ -28,7 +28,6 @@ import {
 } from "@toolbox/mcp-shared";
 import { Approvals } from "./approvals";
 import { DriveMcp } from "./drivemcp";
-import { receiveAttachmentMail } from "./attachmentmail";
 import { approvalStateCodec, askingServer } from "./chatapproval";
 import { publicPage } from "./about";
 import { DraftFiles, sweepDraftFiles } from "./draftfiles";
@@ -134,6 +133,7 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
       const mail = new MailFetch({
         vault,
         staging: stagingFor(env, email),
+        bucket: env.TRANSIT_BUCKET,
         approvals,
         approvalsUrl,
         account: label,
@@ -366,9 +366,5 @@ export default {
         console.error("the draft file sweep failed for one user");
       }
     }
-  },
-  /** Mail for ATTACHMENT_ADDRESS, by an Email Routing rule. */
-  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
-    await receiveAttachmentMail(message, env);
   },
 } satisfies ExportedHandler<Env>;

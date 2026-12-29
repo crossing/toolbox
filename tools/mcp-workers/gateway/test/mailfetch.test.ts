@@ -1,15 +1,14 @@
 // Attachments fetched by mail, end to end but for Google and Cloudflare: the
 // request goes out through a fake forward, and the mail comes in through the
-// real handler, parser and stores.
+// real mail Worker, bucket keys, parser and stores.
 
 import { createHash } from "node:crypto";
-import PostalMime from "postal-mime";
 import { beforeEach, describe, expect, it } from "vitest";
-import { dmarcPassed, receiveAttachmentMail } from "../src/attachmentmail";
-import type { Env } from "../src/env";
+import { findCode } from "@toolbox/mcp-shared/src/mailbox";
+import { receive, type Env } from "../../mail/src/index";
 import { StagingArea } from "../src/files/staging";
 import { ApprovalPendingError, GoogleMcpError, UNSURE } from "../src/googlemcp";
-import { findCode, MailFetch } from "../src/mailfetch";
+import { MailFetch } from "../src/mailfetch";
 import type { McpAttachment } from "../src/gmailmcp";
 import { VaultStore } from "../src/vaultstore";
 import { fakeBucket } from "./r2fake";
@@ -29,7 +28,6 @@ const listed = (...names: string[]): McpAttachment[] =>
 
 let now: number;
 let store: VaultStore;
-let stores: Map<string, VaultStore>;
 let bucket: ReturnType<typeof fakeBucket>;
 let env: Env;
 let approval: { id: string; status: string; decidedAt?: number } | null;
@@ -38,19 +36,10 @@ let audited: string[];
 beforeEach(() => {
   now = Date.UTC(2027, 1, 2);
   store = new VaultStore(makeFakeSql());
-  stores = new Map([
-    ["other@example.test", new VaultStore(makeFakeSql())],
-    [USER, store],
-  ]);
   bucket = fakeBucket();
   approval = null;
   audited = [];
-  env = {
-    ATTACHMENT_ADDRESS: INBOX,
-    ALLOWED_EMAILS: [...stores.keys()].join(","),
-    TRANSIT_BUCKET: bucket.bucket,
-    USER_VAULT: { idFromName: (name: string) => name, get: (id: string) => stores.get(id) },
-  } as unknown as Env;
+  env = { ATTACHMENT_ADDRESS: INBOX, ATTACHMENT_SENDERS: ` ${ACCOUNT.toUpperCase()}, b@example.test`, TRANSIT_BUCKET: bucket.bucket };
 });
 
 interface MailOptions {
@@ -91,11 +80,7 @@ function mail(text: string, { auth = [PASS], from = `Owner <${ACCOUNT}>`, files 
 
 async function deliver(raw: string, to = INBOX): Promise<string | null> {
   let rejected: string | null = null;
-  await receiveAttachmentMail(
-    { to, raw: new Response(raw).body!, setReject: (reason: string) => void (rejected = reason) } as never,
-    env,
-    () => now,
-  );
+  await receive({ to, raw: new Response(raw).body!, setReject: (reason: string) => void (rejected = reason) } as never, env);
   return rejected;
 }
 
@@ -113,6 +98,7 @@ function setup(attachments = listed("c.pdf"), onForward?: (text: string) => Prom
     new MailFetch({
       vault: store,
       staging: new StagingArea(bucket.bucket, USER, () => now),
+      bucket: bucket.bucket,
       approvals: { get: async () => approval as never },
       approvalsUrl: "https://gateway.test/manage/approvals",
       account: ACCOUNT,
@@ -171,7 +157,6 @@ describe("fetching", () => {
   it("an unknown attachment, or a gateway without the address, sends nothing", async () => {
     const { forwards, gmail, get, fetcher } = setup(listed("c.pdf", "d.pdf"));
     await expect(get("FAKE-other")).rejects.toMatchObject({ status: 404 });
-    env.ATTACHMENT_ADDRESS = undefined;
     await expect(fetcher("").attachment(gmail, "FAKE-m1", "FAKE-a1")).rejects.toMatchObject({ status: 501 });
     expect(forwards).toHaveLength(0);
   });
@@ -246,83 +231,71 @@ describe("when Google wants the owner's approval", () => {
 });
 
 describe("mail that must not get in", () => {
-  /** Opens a request, delivers one mail for it, and says what became of both. */
+  /** Opens a request, delivers one mail for it, and says what became of it. */
   async function attempt(options: MailOptions & { text?: (real: string) => string }, to?: string) {
     let real = "";
     const { get } = setup(undefined, async (text) => void (real = text));
     await get().catch(() => {});
     const rejected = await deliver(mail((options.text ?? ((t) => t))(real), options), to);
-    return { rejected, staged: bucket.objects.size, real, get };
+    const kept = [...bucket.objects.values()].filter((object) => object.bytes.length > 0).length;
+    return { rejected, kept, notes: bucket.objects.size - kept, real, get };
   }
 
   it.each<[string, MailOptions & { text?: (real: string) => string }]>([
-    ["no code", { text: () => "hello" }],
-    ["a code nobody asked for", { text: () => `gateway-copy-${"0".repeat(32)}` }],
-    ["DMARC failed", { auth: ["mx.cloudflare.net; dkim=pass; dmarc=fail; spf=pass"] }],
-    ["no DMARC result", { auth: ["mx.cloudflare.net; dkim=pass; spf=pass"] }],
+    ["no signature", { auth: ["mx.cloudflare.net; dkim=none; dmarc=pass header.from=example.test; spf=pass"] }],
+    ["a broken signature", { auth: ["mx.cloudflare.net; dkim=fail header.d=example.test; dmarc=pass; spf=pass"] }],
+    ["another domain's signature", { auth: ["mx.cloudflare.net; dkim=pass header.d=example-test.gappssmtp.com; dmarc=pass; spf=pass"] }],
+    ["a longer domain", { auth: ["mx.cloudflare.net; dkim=pass header.d=example.test.evil.test"] }],
     ["no results at all", { auth: [] }],
     ["another server's results", { auth: [PASS.replace("mx.cloudflare.net", "mx.evil.test")] }],
-    ["a forged pass below the real failure", { auth: ["mx.cloudflare.net; dmarc=fail", PASS] }],
-    ["another sender", { from: "Eve <eve@evil.test>" }],
+    ["a forged pass below the real failure", { auth: ["mx.cloudflare.net; dkim=fail header.d=example.test", PASS] }],
+    ["another sender", { from: "Eve <eve@evil.test>", auth: [PASS.replaceAll("example.test", "evil.test")] }],
+    ["another sender at the same domain", { from: "Eve <eve@example.test>" }],
     ["the account only as a display name", { from: `"${ACCOUNT}" <eve@evil.test>` }],
     ["two From headers", { extraHeaders: ["From: eve@evil.test"] }],
   ])("%s", async (_name, options) => {
-    expect(await attempt(options)).toMatchObject({ rejected: "not accepted", staged: 0 });
+    expect(await attempt(options)).toMatchObject({ rejected: "not accepted", kept: 0, notes: 1 });
   });
 
-  it("another recipient", async () => {
-    expect(await attempt({}, "else@gateway.test")).toMatchObject({ rejected: "not accepted", staged: 0 });
+  it("without a code, or to another address, leaves nothing at all", async () => {
+    expect(await attempt({ text: () => "hello" })).toMatchObject({ rejected: "not accepted", kept: 0, notes: 0 });
+    expect(await attempt({}, "else@gateway.test")).toMatchObject({ rejected: "not accepted", kept: 0, notes: 0 });
   });
 
-  it("a code that was used, or whose account is unlinked", async () => {
-    const { rejected, staged, real } = await attempt({});
-    expect([rejected, staged]).toEqual([null, 1]);
-    expect(await deliver(mail(real))).toBe("not accepted");
-    expect(bucket.objects.size).toBe(1);
-
-    const second = setup(undefined, async (text) => void (late = text));
-    let late = "";
-    await second.get("FAKE-a1", "FAKE-m2").catch(() => {});
-    store.deleteAccount("google-mcp", ACCOUNT);
-    expect(await deliver(mail(late))).toBe("not accepted");
-    expect(bucket.objects.size).toBe(1);
+  it("no sender is let in until some are named", async () => {
+    env.ATTACHMENT_SENDERS = undefined;
+    expect(await attempt({})).toMatchObject({ rejected: "not accepted", kept: 0 });
   });
 
   it("the agent is told why, once, and may then ask again", async () => {
-    const { get } = await attempt({ from: "alias@example.test" });
-    await expect(get()).rejects.toThrow(/ATTACHMENT_SENDERS/);
+    const { get } = await attempt({ auth: ["mx.cloudflare.net; dkim=pass header.d=other.test"] });
+    await expect(get()).rejects.toThrow(/no valid signature by example.test \(signed by other.test\)/);
+    expect(bucket.objects.size).toBe(0);
     await expect(get()).rejects.toMatchObject({ status: 504 });
   });
 
-  it("an address in ATTACHMENT_SENDERS is let in", async () => {
-    env.ATTACHMENT_SENDERS = "Alias@example.test, b@example.test";
-    expect(await attempt({ from: "alias@example.test" })).toMatchObject({ rejected: null, staged: 1 });
+  it("a code nobody asked for is never collected, and one mail is staged only once", async () => {
+    const { get, real } = await attempt({ text: () => `gateway-copy-${"0".repeat(32)}` });
+    await expect(get()).rejects.toMatchObject({ status: 504 });
+    expect(await deliver(mail(real))).toBeNull();
+    await get();
+    expect([...bucket.objects.keys()].filter((key) => !key.startsWith("staged/_mail/"))).toHaveLength(1);
+  });
+
+  it("leaves nothing behind when the account was unlinked meanwhile", async () => {
+    const { get, forwards } = setup(undefined, async (text) => {
+      await deliver(mail(text));
+      store.deleteAccount("google-mcp", ACCOUNT);
+    });
+    await expect(get()).rejects.toThrow(/cancelled/);
+    expect(forwards).toHaveLength(1);
+    expect(bucket.objects.size).toBe(0);
   });
 
   it("when one file cannot be staged none is kept, and the agent hears why", async () => {
-    let real = "";
-    const { get } = setup(undefined, async (text) => void (real = text));
-    await get().catch(() => {});
     const files = [{ name: "a.pdf", data: PDF }, { name: "x".repeat(5000), data: PDF }];
-    expect(await deliver(mail(real, { files }))).toBe("not accepted");
-    expect(bucket.objects.size).toBe(0);
+    const { get } = setup(undefined, (text) => deliver(mail(text, { files })));
     await expect(get()).rejects.toThrow(/too long/);
+    expect(bucket.objects.size).toBe(0);
   });
-});
-
-describe("dmarcPassed", () => {
-  const check = async (...auth: string[]) => dmarcPassed((await PostalMime.parse(mail("x", { auth, files: [] }))).headers);
-
-  it.each([
-    [PASS, true],
-    ["mx.cloudflare.net 1; dmarc=pass (p=none; dis=none) header.from=example.test", true],
-    ["mx.cloudflare.net; dmarc=passed", false],
-    ["mx.cloudflare.net; dmarc=pass; dmarc=fail", false],
-    ['mx.cloudflare.net; spf=fail smtp.mailfrom="x; dmarc=pass"; dmarc=fail', false],
-    ["mx.cloudflare.net; spf=fail (x; dmarc=pass ); dkim=none", false],
-    ["mx.cloudflare.net; spf=fail (x (y); dmarc=pass ); dkim=none", false],
-    ["mx.cloudflare.net; spf=fail (x; dmarc=pass", false],
-    ["mx.evil.test (mx.cloudflare.net); dmarc=pass", false],
-    ["mx.cloudflare.net.evil.test; dmarc=pass", false],
-  ])("%s → %s", async (value, passed) => expect(await check(value)).toBe(passed));
 });

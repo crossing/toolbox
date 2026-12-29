@@ -3,16 +3,19 @@
 //
 //   gmail_get_attachment / a gmail: ref
 //     → Google's `forward`, to ATTACHMENT_ADDRESS, with a one-time code
-//     → Cloudflare Email Routing → email() (attachmentmail.ts)
-//     → every attachment of the message staged in R2, noted on the request
-//     → this side, which has been waiting, reads the one it was asked for
+//     → Cloudflare Email Routing → the mail Worker (../../mail), which checks
+//       the sender and leaves the mail in the bucket
+//     → this side, which has been waiting, stages every attachment of it
+//       (attachmentmail.ts) and reads the one it was asked for
 //
 // The address never changes, so the owner can allow it once for good. The code
 // is what ties a mail to a request: it is random, kept only as a hash, and
 // works once. A second attachment of the same message, or a repeat within a
 // week, is served from staging without another mail.
 
+import { hashCode } from "@toolbox/mcp-shared/src/mailbox";
 import type { Approvals } from "./approvals";
+import { collectMail, type CollectDeps } from "./attachmentmail";
 import type { StagedFile, StagingArea } from "./files/staging";
 import { FileError, type SinkBody } from "./files/types";
 import type { McpAttachment } from "./gmailmcp";
@@ -27,21 +30,10 @@ const LOST_MS = 10 * 60 * 1000;
 /** Shorter than staging's 7 days, so a file found here has time left to be read. */
 const REUSE_MS = 6 * 24 * 60 * 60 * 1000;
 
-const CODE = /gateway-copy-([0-9a-f]{32})(?![0-9a-f])/;
-
-export function findCode(text: string): string | null {
-  return CODE.exec(text)?.[1] ?? null;
-}
-
-export async function hashCode(code: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 type Maybe<T> = Promise<T> | T;
 
 /** The vault methods this needs: UserVault's stub, or a VaultStore in tests. */
-export interface MailFetchVault {
+export interface MailFetchVault extends Pick<CollectDeps["vault"], "finishMailFetch" | "failMailFetch"> {
   beginMailFetch(row: Pick<MailFetchRow, "codeHash" | "account" | "messageId" | "sentAt">, lostBefore: number): Maybe<MailFetchRow | null>;
   getMailFetch(codeHash: string): Maybe<MailFetchRow | null>;
   holdMailFetch(codeHash: string, approvalId: string): unknown;
@@ -51,11 +43,12 @@ export interface MailFetchVault {
 export interface MailFetchDeps {
   vault: MailFetchVault;
   staging: StagingArea;
+  /** Where the mail Worker leaves the mails. */
+  bucket: CollectDeps["bucket"];
   approvals: Pick<Approvals, "get">;
   approvalsUrl: string;
-  /** The account label, which is also the address the copy must come from. */
   account: string;
-  /** ATTACHMENT_ADDRESS; unset on a gateway without the mail route. */
+  /** ATTACHMENT_ADDRESS; empty on a gateway without the mail route. */
   address?: string;
   /** Told of every mail asked for: it is a send, though the owner's own address gets it. */
   sent?: (messageId: string) => Promise<void>;
@@ -146,6 +139,7 @@ export class MailFetch {
   private async arrival(codeHash: string): Promise<MailFile[]> {
     const deadline = this.now() + WAIT_MS;
     for (;;) {
+      await collectMail(codeHash, { ...this.deps, now: this.now });
       const row = await this.deps.vault.getMailFetch(codeHash);
       if (!row) throw new FileError(502, "the request for this attachment was cancelled; try again");
       if (row.files) return row.files;
