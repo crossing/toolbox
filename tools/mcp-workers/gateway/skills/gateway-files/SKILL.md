@@ -155,15 +155,13 @@ for as long as the draft exists, and gives Google the whole set again each time.
 
 `gmail_list_drafts` shows `attachments` for a draft whose files the gateway knows.
 `gmail_get_draft` shows the names and sizes of whatever the draft has now, and its From address.
-To send from another address, call `gmail_set_draft_from`; later changes through the gateway
-keep it. A `senderNote` in an answer means that failed: check the draft's `from`.
+To send from another address, pass `from` to `gmail_create_draft`, or call
+`gmail_set_draft_from` on a draft that exists; later changes through the gateway keep it. A `senderNote` in an answer means that failed: check the draft's `from`.
 
-- **A draft written or edited in Gmail may hold files the gateway cannot see**, so a change to
-  it is refused. Ask the person, and do what they say:
-  - the files are still exactly the ones the refusal names: repeat the call with
-    `attachments_confirmed: true`;
-  - they are not: give the whole list with `attachment_refs`, or have them change it in Gmail.
-  Never confirm on your own.
+- **A file somebody added in Gmail would be lost**, because the gateway has no copy of it. Such
+  a draft is refused and the file named. Ask the person: either they make the change in Gmail,
+  or give the whole list with `attachment_refs`, that file included. Editing the text in Gmail,
+  or removing a file there, is no obstacle.
 - Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
 - **A timeout is different: Google may still save the change.** Large files can take a minute.
   Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new

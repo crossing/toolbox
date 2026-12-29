@@ -62,9 +62,13 @@ function view(draft: RawDraft): DraftView {
   let plain = "";
   let html = "";
   const walk = (part: Part) => {
-    if (part.filename) {
-      attachments.push({ filename: part.filename, mimeType: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? 0 });
-    } else if (part.body?.data) {
+    const type = part.mimeType ?? "";
+    // Unnamed ones count too: whatever is not body text is lost when the draft is rebuilt.
+    if (part.filename || (type && !/^(multipart\/|text\/(plain|html)$)/i.test(type))) {
+      attachments.push({ filename: part.filename || "(unnamed)", mimeType: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? 0 });
+      return;
+    }
+    if (part.body?.data) {
       if (part.mimeType === "text/plain") plain ||= new TextDecoder().decode(base64UrlToBytes(part.body.data));
       if (part.mimeType === "text/html") html ||= new TextDecoder().decode(base64UrlToBytes(part.body.data));
     }
