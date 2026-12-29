@@ -94,7 +94,12 @@ function question(approval: Approval) {
   const offered = choices(approval);
   const { message, title } = approval.call.prompt;
   const text = `${GOOGLE_MCP_SERVERS[approval.call.server].title} · ${approval.tool}, as ${approval.account}\n\n${plain(message)}\n\n${title}`;
-  if (!offered || text.length > MAX_MESSAGE) return null;
+  if (!offered || text.length > MAX_MESSAGE) {
+    // Nothing of the question itself: it can quote a mail.
+    const values = approval.call.prompt.options.map((option) => option.value).join(",").slice(0, 300);
+    console.warn(`${approval.tool}: cannot be asked in the chat, only on the page (${text.length} characters, choices ${values})`);
+    return null;
+  }
   const { always } = offered;
   return inputRequired.elicit({
     message: text,
