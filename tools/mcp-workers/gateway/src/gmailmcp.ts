@@ -156,7 +156,7 @@ export class GmailMcp {
       return object(await this.client.callTool("gmail", name, args));
     } catch (err) {
       const plain = err instanceof GoogleMcpError && !(err instanceof ApprovalPendingError) && !(err instanceof GoogleApprovalRequiredError);
-      if (plain && /not[ _]found/i.test(err.message)) throw new GmailNotFoundError(err.message);
+      if (plain && /not (be )?found|not_found/i.test(err.message)) throw new GmailNotFoundError(err.message);
       throw err;
     }
   }
