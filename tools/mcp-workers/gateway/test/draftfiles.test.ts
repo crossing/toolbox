@@ -29,7 +29,7 @@ function setup() {
   const failing = { update: false };
   const find = (id: string) => {
     const draft = drafts.get(id);
-    if (!draft) throw new GoogleMcpError("Gmail: Requested entity was not found.");
+    if (!draft) throw new GoogleMcpError("Gmail: The requested draft could not be found.");
     return draft;
   };
   const tools: Record<string, (args: Args) => unknown> = {
