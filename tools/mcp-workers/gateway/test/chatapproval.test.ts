@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Approvals } from "../src/approvals";
 import { registerCalendarReadTools, registerCalendarWriteTools } from "../src/calendar";
 import { approvalStateCodec, askingServer } from "../src/chatapproval";
+import { asResult, WAITING_META } from "../src/toolutil";
 import { GoogleMcpClient } from "../src/googlemcp";
 import { auditedServer, type GatewayToolContext } from "../src/registry";
 import { VaultStore } from "../src/vaultstore";
@@ -238,6 +239,45 @@ describe("what an answer in the chat cannot do", () => {
     await refusedAll();
     expect(sent).toHaveLength(1);
     expect(rows()[0]).toMatchObject({ status: "waiting" });
+  });
+});
+
+describe("forwarding a long mail", () => {
+  const OWN = "copies@gw.example.test";
+  const MAIL = `To: ${OWN}\n\nSubject: Fwd: Big\\_one\n\nBody:\n${"x".repeat(6000)}END`;
+
+  /** What the owner is asked about a held forward with these arguments; null if only the page has it. */
+  async function asked(args: Json, tool = "forward"): Promise<string | null> {
+    const approvals = new Approvals(store, VAULT_KEY);
+    const id = await approvals.hold("calendar", OWNER, {
+      server: "calendar",
+      tool,
+      args,
+      prompt: { message: MAIL, title: "Allow it?", requestKey: "k", field: "f", options: ALL.map((value) => ({ value, label: value })) },
+    });
+    let wrapped: (args: unknown, ctx: unknown) => Promise<Json> = async () => ({});
+    const server = { registerTool: (_name: string, _config: unknown, handler: typeof wrapped) => void (wrapped = handler) };
+    askingServer(server as never, { approvals, url: PAGE, email: OWNER, secret: "fake-secret", client: async () => null as never, ownAddress: OWN, audit: async () => {} })
+      .registerTool("t", {} as never, (async () => ({ ...asResult({}), _meta: { [WAITING_META]: id } })) as never);
+    const envelope = { "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } };
+    const result = await wrapped({}, { mcpReq: { envelope } });
+    return result.inputRequests?.approval.params.message ?? null;
+  }
+
+  it("to the gateway itself is asked in the chat, saying what is left out", async () => {
+    const text = (await asked({ to: [OWN], messageId: "m" }))!;
+    expect(text).toContain(`To: ${OWN}`);
+    expect(text).toContain("Fwd: Big_one");
+    expect(text).toContain(`The rest of the quoted mail is on ${PAGE}`);
+    expect(text).not.toContain("END");
+    expect(text.length).toBeLessThan(1500);
+  });
+
+  it("to anyone else, also, is never shortened", async () => {
+    for (const args of [{ to: ["eve@evil.test"] }, { to: [OWN, "eve@evil.test"] }, { to: [OWN], bcc: ["eve@evil.test"] }, { to: OWN }]) {
+      expect(await asked(args)).toBeNull();
+    }
+    expect(await asked({ to: [OWN] }, "send_message")).toBeNull();
   });
 });
 

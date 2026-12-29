@@ -43,6 +43,8 @@ const ALWAYS = "always";
 const TOO_FAST_MS = 3000;
 /** Claude shows at most this much, and a question cut short is not informed consent. */
 const MAX_MESSAGE = 4000;
+/** Enough of a forward's text for its recipient, subject, attachments and note, which come first. */
+const OWN_FORWARD_CHARS = 700;
 /** As long as the kept call. Claude Code leaves a question open until it is answered, so a late answer must still count. */
 const TTL_SECONDS = APPROVAL_TTL_MS / 1000;
 
@@ -58,6 +60,8 @@ export interface ChatApprovalOptions {
   email: string;
   secret: string;
   client(approval: Approval): Promise<GoogleMcpClient>;
+  /** Where the gateway has mail sent to itself (mailfetch.ts), if anywhere. */
+  ownAddress?: string;
   audit(tool: string, summary: string, status: "ok" | "error" | "waiting" | "refused", caller?: CallerInfo): Promise<void>;
 }
 
@@ -79,7 +83,29 @@ function canAsk(ctx: ServerContext | undefined): ctx is ServerContext {
 }
 
 /** Google writes Markdown; clients show plain text. Link targets stay visible. */
-const plain = (text: string) => text.replaceAll("**", "").replace(/\[([^\]\n]*)\]\((https?:[^)\s]*)\)/g, "$1 ($2)");
+const plain = (text: string) =>
+  text
+    .replaceAll("**", "")
+    .replace(/\[([^\]\n]*)\]\((https?:[^)\s]*)\)/g, "$1 ($2)")
+    .replace(/\\([\\`*_{}[\]()<>#+.!|~-])/g, "$1");
+
+/** Whether this only sends a mail to the gateway itself. Only Gmail has a `forward`. */
+function isOwnForward({ call: { tool, args } }: Approval, ownAddress?: string): boolean {
+  const { to, cc, bcc } = args;
+  const none = (list: unknown) => list === undefined || (Array.isArray(list) && list.length === 0);
+  return !!ownAddress && tool === "forward" && Array.isArray(to) && to.length === 1 && to[0] === ownAddress && none(cc) && none(bcc);
+}
+
+/**
+ * Google quotes the whole mail when one is forwarded, which can be too long for
+ * the chat. The end is left out, and said to be, only when nobody but the
+ * gateway gets the mail.
+ */
+function shown(approval: Approval, url: string, ownAddress?: string): string {
+  const text = plain(approval.call.prompt.message);
+  if (text.length <= OWN_FORWARD_CHARS || !isOwnForward(approval, ownAddress)) return text;
+  return `${text.slice(0, OWN_FORWARD_CHARS)}…\n\n[The rest of the quoted mail is on ${url}. This goes only to the gateway's own address, to fetch the attachments.]`;
+}
 
 /** What Accept, Decline and the tick box stand for, or null if Google's choices do not fit that. */
 function choices({ call }: Approval) {
@@ -90,10 +116,10 @@ function choices({ call }: Approval) {
   return { refuse: refuse.value, always: lasting.length === 1 ? lasting[0] : undefined };
 }
 
-function question(approval: Approval) {
+function question(approval: Approval, url: string, ownAddress?: string) {
   const offered = choices(approval);
-  const { message, title } = approval.call.prompt;
-  const text = `${GOOGLE_MCP_SERVERS[approval.call.server].title} · ${approval.tool}, as ${approval.account}\n\n${plain(message)}\n\n${title}`;
+  const { title } = approval.call.prompt;
+  const text = `${GOOGLE_MCP_SERVERS[approval.call.server].title} · ${approval.tool}, as ${approval.account}\n\n${shown(approval, url, ownAddress)}\n\n${title}`;
   if (!offered || text.length > MAX_MESSAGE) {
     // Nothing of the question itself: it can quote a mail.
     const values = approval.call.prompt.options.map((option) => option.value).join(",").slice(0, 300);
@@ -125,7 +151,7 @@ export function askingServer(server: McpServer, options: ChatApprovalOptions): M
   const codec = approvalStateCodec(options.secret, options.email);
 
   const ask = async (approval: Approval, tool: string, ctx: ServerContext) => {
-    const request = question(approval);
+    const request = question(approval, url, options.ownAddress);
     if (!request) return null;
     return inputRequired({ inputRequests: { [KEY]: request }, requestState: await codec.mint({ id: approval.id, tool, askedAt: Date.now() }, ctx) });
   };
