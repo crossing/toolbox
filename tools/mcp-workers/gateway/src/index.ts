@@ -204,6 +204,7 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
     url: approvalsUrl,
     email,
     secret: env.COOKIE_SECRET,
+    ownAddress: env.ATTACHMENT_ADDRESS?.trim(),
     client: ({ service, account }) => googleMcpClientForUser(env, email, service, account),
     audit: ctx.audit,
   });
