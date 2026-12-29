@@ -12,7 +12,8 @@
   "compatibility_flags": ["nodejs_compat"],
   // Where this Worker is reachable, so a delivery-report URL can be built from
   // a tool call — which, unlike a page request, has no Request to read it from.
-  "vars": { "PUBLIC_ORIGIN": "https://mcp.xing.works" },
+  // ATTACHMENT_ADDRESS is the mail Worker's (../mail/wrangler.jsonc).
+  "vars": { "PUBLIC_ORIGIN": "https://mcp.xing.works", "ATTACHMENT_ADDRESS": "attachments@mail.xing.works" },
   "alias": {
     // Optional peer of the agents package; only its AI-chat path needs it.
     "ai": "../shared/src/ai-stub.ts"

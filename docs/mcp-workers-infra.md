@@ -29,11 +29,12 @@ tearing down mcp-workers.
 Account and zone IDs: `npx wrangler whoami`, or the dashboard URL. All
 commands below need `CLOUDFLARE_API_TOKEN` (see *Credentials*).
 
-### Workers (2)
+### Workers (3)
 
 | Worker | Custom domain | Purpose | Retire when |
 |---|---|---|---|
 | `gateway-mcp` | `mcp.xing.works` | The gateway — the only connector claude.ai needs | Tearing down the whole stack |
+| `gateway-mail` | none; mail for `attachments@mail.xing.works` | Receives the mails the gateway forwards to itself for their attachments | Tearing down the whole stack. Remove its Email Routing rule and the `mail` subdomain too |
 | `whatsapp-bridge` | none, by design | Hosts the WhatsApp bridge Durable Object; reached only over the gateway's cross-script binding | Tearing down the whole stack, or abandoning G4 |
 
 `whatsapp-bridge` the Worker is unrelated to the former `tools/whatsapp-bridge`,
@@ -91,7 +92,8 @@ curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
 `gateway-transit` is the `files` service's staging area (`_Transit`): uploads
 through signed URLs, and copies of Gmail, WhatsApp and FreeAgent files a
 sandbox asked to download. It is private; only the gateway's binding reads it.
-Keys are `staged/<owner>/<id>`.
+Keys are `staged/<owner>/<id>`, and `staged/_mail/<hash>` for mails waiting to
+be collected.
 
 It must exist before the gateway is deployed. From `tools/mcp-workers`:
 
@@ -137,8 +139,8 @@ live only inside the Worker and die with it. Current names:
   `FREEAGENT_CLIENT_ID`, `FREEAGENT_CLIENT_SECRET`, `ALLOWED_COMPANY`,
   `VAULT_KEY`, `COOKIE_SECRET`, `FILES_URL_KEY`. Optional, and not in the
   manifest until the client exists: `GOOGLE_MCP_CLIENT_ID`,
-  `GOOGLE_MCP_CLIENT_SECRET` (see *The MCP client*), `ATTACHMENT_ADDRESS` and
-  `ATTACHMENT_SENDERS` (see *Gmail attachments by mail*)
+  `GOOGLE_MCP_CLIENT_SECRET` (see *The MCP client*)
+- `gateway-mail`: `ATTACHMENT_SENDERS` (see *Gmail attachments by mail*)
 - `whatsapp-bridge`: none. It has no upstream OAuth and no HTTP surface; the
   WhatsApp session lives in its Durable Object and nowhere else.
 
@@ -314,28 +316,42 @@ Gmail:
 ### Gmail attachments by mail
 
 Google's MCP server lists attachments but has no tool to download them. It can
-forward a message with them, so the gateway has the message forwarded to
-`ATTACHMENT_ADDRESS`, an address of its own, and stages the files that arrive
-(`gateway/src/mailfetch.ts` asks, `gateway/src/attachmentmail.ts` receives).
+forward a message with them, so the gateway has it forwarded to
+`attachments@mail.xing.works`, an address of its own:
+
+1. `gateway/src/mailfetch.ts` asks for the forward, with a one-time code in it;
+2. Email Routing hands the mail to the **`gateway-mail`** Worker (`mail/`), which
+   checks the sender and leaves the mail in the bucket;
+3. the gateway, a local one included, collects it from there and stages its files
+   (`gateway/src/attachmentmail.ts`).
+
 `gmail_get_attachment`, `file_transfer` and the save and attach tools use this.
-Without `ATTACHMENT_ADDRESS` they cannot fetch a Gmail attachment.
+
+The address is no secret. A mail is kept only when its From is in
+`ATTACHMENT_SENDERS`, it has a **valid DKIM signature by that From address's own
+domain**, and it carries a request's code. SPF or DMARC alone is not enough. If
+the sender check refuses a mail that has a code, the agent is told the reason,
+including which domains did sign it.
 
 Set it up once:
 
-1. Pick a literal address with an unguessable local part on a domain or
-   subdomain that receives no other mail. Turning Email Routing on puts
-   Cloudflare's MX and SPF records on that name.
-2. Deploy the gateway, then in **Email Service → Email Routing** add a routing
-   rule: that address → **Send to a Worker** → `gateway-mcp`. No catch-all. The
-   rule is not in `wrangler.jsonc`, because this repo is public.
-3. Set `ATTACHMENT_ADDRESS`. If the Gmail account sends as another address, put
-   that one in `ATTACHMENT_SENDERS`.
-4. Ask an agent for an attachment. Google will want the send approved: check the
-   recipient on `/manage/approvals` and allow **that recipient** always, never
-   the whole tool.
+1. **Signature.** Each sending domain must sign its own mail. Gmail addresses do.
+   For a Google Workspace domain, open Admin console → Apps → Google Workspace →
+   Gmail → **Authenticate email**, generate a record, add it to the domain's DNS
+   (`google._domainkey`), then press **Start authentication**. Without that,
+   Google signs as `*.gappssmtp.com`, which is refused.
+2. **Senders.** Put the addresses the Gmail account sends as, comma-separated, in
+   the 1Password field that the manifest names for `mail`.
+3. **Worker.** `npm run deploy:mail`, then `scripts/op-cf-secrets.sh mail`. Until
+   the secret is there it accepts nothing.
+4. **Routing.** In **Email Service → Email Routing** onboard `xing.works`, then add
+   `mail` under its **Settings → Subdomains**. Cloudflare adds the MX and SPF
+   records. Then add a rule: `attachments@mail.xing.works` → **Send to a Worker** →
+   `gateway-mail`. No catch-all. The deploy token has no zone permissions, so
+   this is not in `wrangler.jsonc`.
+5. Ask an agent for an attachment. Google will want the send approved: check the
+   recipient and allow **that recipient** always, never the whole tool.
 
-A mail is let in only with the one-time code of an open request, a DMARC pass
-found by Cloudflare, and From being that account or in `ATTACHMENT_SENDERS`.
 What to expect:
 
 - the first attachment of a message takes as long as the mail does. After 25
