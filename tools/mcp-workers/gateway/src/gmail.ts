@@ -5,6 +5,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { addressOf } from "./draftrest";
 import { exportedFilename, fetchDriveAttachment } from "./drive";
 import type { DriveMcp, GetDriveClient } from "./drivemcp";
 import { enforceCap, FILE_CAPS, FileError, readAll } from "./files/types";
@@ -86,7 +87,7 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
   server.registerTool(
     "gmail_list_drafts",
     {
-      description: "List Gmail drafts.",
+      description: "List Gmail drafts, with their text and From address. gmail_search and gmail_get_message do not cover drafts.",
       inputSchema: z.object({
         max_results: z.number().int().min(1).max(50).optional().describe("Default 20"),
         account: ACCOUNT_PARAM,
@@ -95,6 +96,20 @@ export function registerGmailReadTools(server: McpServer, getClient: GetClient):
     },
     async ({ max_results, account }) =>
       run(async () => (await getClient(account)).drafts(max_results ?? 20)),
+  );
+
+  server.registerTool(
+    "gmail_get_draft",
+    {
+      description:
+        "Read one Gmail draft as it is now, edits made in Gmail included: From, recipients, subject, body, and the names and sizes of its attachments (not their bytes).",
+      inputSchema: z.object({
+        draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
+        account: ACCOUNT_PARAM,
+      }),
+      annotations: READ_ONLY,
+    },
+    async ({ draft_id, account }) => run(async () => (await getClient(account)).readDraft(draft_id)),
   );
 
   server.registerTool(
@@ -524,6 +539,36 @@ export function registerGmailWriteTools(
                   driveParam: "add_drive_attachments",
                 }),
         });
+      }),
+  );
+
+  server.registerTool(
+    "gmail_set_draft_from",
+    {
+      description:
+        "Choose the address a draft will be sent from. Changes nothing else about the draft and never sends. " +
+        "The address must be the account's own or one of its \"Send mail as\" addresses in Gmail. A new draft starts with Gmail's default address. " +
+        "Do this last: another change to the draft can put the default back, so check `from` with gmail_get_draft.",
+      inputSchema: z.object({
+        draft_id: z.string().describe("Draft id from gmail_list_drafts (not the message id)"),
+        from: z.string().describe("The address alone, without a name"),
+        account: ACCOUNT_PARAM,
+      }),
+      annotations: WRITE,
+    },
+    async ({ draft_id, from, account }) =>
+      run(async () => {
+        const [address, ...more] = plainAddresses(from);
+        if (!address || more.length > 0) throw new FileError(400, "from takes exactly one address");
+        const draft = await (await getClient(account)).setDraftFrom(draft_id, address);
+        if (addressOf(draft.from) !== address.toLowerCase()) {
+          throw new FileError(
+            409,
+            `Gmail kept "${draft.from}" as the sender: "${address}" is probably not one of this account's "Send mail as" addresses. The rest of the draft is as it was.`,
+          );
+        }
+        const { body: _body, ...rest } = draft;
+        return rest;
       }),
   );
 

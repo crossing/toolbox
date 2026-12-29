@@ -154,6 +154,9 @@ for as long as the draft exists, and gives Google the whole set again each time.
 | Drop all the files | `gmail_update_draft` with `remove_attachments=["*"]` |
 
 `gmail_list_drafts` shows `attachments` for a draft whose files the gateway knows.
+`gmail_get_draft` shows the names and sizes of whatever the draft has now, and its From address.
+To send from another address, call `gmail_set_draft_from` last, after any other change, and
+check `from` in its answer.
 
 - **A draft written or edited in Gmail may hold files the gateway cannot see**, so a change to
   it is refused. Ask the person, and do what they say:

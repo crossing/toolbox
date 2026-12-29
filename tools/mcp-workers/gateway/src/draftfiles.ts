@@ -96,6 +96,12 @@ export class DraftFiles {
     }
   }
 
+  /** The gateway changed something else about the draft: its record moves to the new message id, if it was still good. */
+  async follow(draftId: string, from: string, to: string): Promise<void> {
+    const row = await this.find(draftId);
+    if (row && row.messageId === from) await this.vault.putDraftFiles({ ...row, messageId: to, updatedAt: this.now() });
+  }
+
   async forget(row: DraftFilesRow): Promise<void> {
     await this.vault.deleteDraftFiles(row.account, row.draftId);
     await this.discard(row.files.map((file) => file.id));
