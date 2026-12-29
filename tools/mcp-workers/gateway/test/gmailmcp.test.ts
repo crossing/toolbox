@@ -155,11 +155,11 @@ describe("reading", () => {
   it("drafts come with their text, and point the way when read as messages", async () => {
     const google = server({
       list_drafts: () => ({ drafts: [{ ...DRAFT, toRecipients: ["a@example.test"], subject: "S", plaintextBody: "B" }] }),
-      get_message: refuse("Gmail: Requested entity was not found."),
+      get_message: refuse("Gmail: I can't use this email message because it's a draft."),
     });
     const { body } = await google.call("gmail_list_drafts", {});
     expect(body.drafts[0]).toMatchObject({ id: "FAKE-d1", message: { id: "FAKE-dm1", threadId: "FAKE-t1" }, to: "a@example.test", subject: "S", body: "B" });
-    expect((await google.call("gmail_get_message", { message_id: "FAKE-dm1" })).text).toContain("gmail_list_drafts");
+    expect((await google.call("gmail_get_message", { message_id: "FAKE-dm1" })).text).toContain("gmail_get_draft");
   });
 
   it("reads every page of filters", async () => {

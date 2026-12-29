@@ -3,12 +3,15 @@
 //
 //   - delete a draft, a label or a filter, or put a message in or take it out
 //     of Trash or Spam by label;
+//   - read a draft whole or choose its From address: draftrest.ts does those two
+//     over the REST API, and nothing else may;
 //   - show a draft's attachments. An update drops every attachment it is not
 //     given again, so the gateway gives again the ones it attached itself
 //     (draftfiles.ts), and refuses when the draft may have others;
 //   - empty a field of a draft: an empty value means "keep what is there".
 
 import type { DraftAttachment, DraftFiles } from "./draftfiles";
+import type { DraftRest, DraftView } from "./draftrest";
 import type { StagedFile } from "./files/staging";
 import { FileError, type SinkBody } from "./files/types";
 import { ApprovalPendingError, GoogleApprovalRequiredError, GoogleMcpError, type GoogleMcpClient } from "./googlemcp";
@@ -149,6 +152,8 @@ export class GmailMcp {
     private mail?: MailFetch,
     /** Remembers what the gateway attached to drafts; without it, any draft with attachments is refused. */
     private kept?: DraftFiles,
+    /** The two draft calls Google's MCP server lacks. */
+    private rest?: DraftRest,
   ) {}
 
   private async call(name: string, args: Json): Promise<Json> {
@@ -156,7 +161,7 @@ export class GmailMcp {
       return object(await this.client.callTool("gmail", name, args));
     } catch (err) {
       const plain = err instanceof GoogleMcpError && !(err instanceof ApprovalPendingError) && !(err instanceof GoogleApprovalRequiredError);
-      if (plain && /not (be )?found|not_found/i.test(err.message)) throw new GmailNotFoundError(err.message);
+      if (plain && /not (be )?found|not_found|because it's a draft/i.test(err.message)) throw new GmailNotFoundError(err.message);
       throw err;
     }
   }
@@ -186,7 +191,7 @@ export class GmailMcp {
     } catch (err) {
       if (!(err instanceof GmailNotFoundError)) throw err;
       throw new GmailNotFoundError(
-        `message "${messageId}" was not found in this mailbox. Message ids are per-account, and a draft's message cannot be read this way: gmail_list_drafts shows drafts with their text.`,
+        `message "${messageId}" was not found in this mailbox. Message ids are per-account, and a draft's message cannot be read this way: use gmail_get_draft with the draft's own id, from gmail_list_drafts.`,
       );
     }
   }
@@ -229,7 +234,7 @@ export class GmailMcp {
     const known = new Map((await this.kept?.list())?.map((row) => [row.draftId, row]));
     return {
       drafts: list(reply.drafts).map((raw) => {
-        const { from: _from, labelIds: _labels, snippet: _snippet, attachments: _none, id: _id, ...content } = toMessage(raw, true) as Json;
+        const { labelIds: _labels, snippet: _snippet, attachments: _none, id: _id, ...content } = toMessage(raw, true) as Json;
         const draft = toDraft(raw);
         const row = known.get(draft.id);
         return {
@@ -242,8 +247,24 @@ export class GmailMcp {
         };
       }),
       ...omitted(reply),
-      note: "`attachments` are the files the gateway put on a draft that nobody changed since. Google does not list a draft's files, so any other draft may have some too.",
+      note: "`attachments` are the files the gateway put on a draft that nobody changed since. Google does not list a draft's files, so any other draft may have some too: gmail_get_draft shows them.",
     };
+  }
+
+  private overRest(): DraftRest {
+    if (!this.rest) throw notOverMcp("read a draft whole or choose its From address");
+    return this.rest;
+  }
+
+  readDraft(draftId: string): Promise<DraftView> {
+    return this.overRest().read(draftId);
+  }
+
+  async setDraftFrom(draftId: string, address: string): Promise<DraftView> {
+    const { draft, replaced } = await this.overRest().setFrom(draftId, address);
+    // The files are the same ones, so the gateway's copies stay good.
+    await this.kept?.follow(draftId, replaced, draft.message.id);
+    return draft;
   }
 
   async createDraft(fields: DraftFields & { replyToMessageId?: string }) {

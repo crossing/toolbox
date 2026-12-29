@@ -31,6 +31,7 @@ import { DriveMcp } from "./drivemcp";
 import { approvalStateCodec, askingServer } from "./chatapproval";
 import { publicPage } from "./about";
 import { DraftFiles, sweepDraftFiles } from "./draftfiles";
+import { DraftRest } from "./draftrest";
 import { vaultFor, type Env } from "./env";
 import { MailFetch } from "./mailfetch";
 import { draftAreaFor, fileUrl, grantStoreFor, handleFilesRequest, isStagedTarget, pinDriveAccount, stagingFor } from "./files/http";
@@ -141,7 +142,8 @@ async function buildServer(env: Env, props: GatewayProps | undefined): Promise<M
         sent: (messageId) => ctx.audit("gmail_forward_to_gateway", `message ${messageId}, for its attachments`, "ok"),
       });
       const kept = new DraftFiles(vault, draftAreaFor(env, email), label);
-      return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined, kept);
+      const rest = new DraftRest(tokenSource(GOOGLE_MCP_ACCOUNT_SERVICE, label));
+      return new GmailMcp(await ctx.googleMcpClient("gmail", label), ctx.canWrite ? mail : undefined, kept, rest);
     },
     driveClient: async (account) => new DriveMcp(await ctx.googleMcpClient("drive", account)),
     freeagentClient: async () => {
