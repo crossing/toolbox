@@ -374,7 +374,7 @@ describe("a file sent to a draft", () => {
   it("is refused when the draft has attachments, or the file is too big", async () => {
     const full = server({ get_draft: refuse("Gmail: INVALID_ARGUMENT") });
     const first = await staged(full.gmail);
-    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments the gateway did not put there/);
+    await expect(transfer(first.from, toDraft, first.ctx)).rejects.toThrow(/attachments the gateway has no copy of/);
     const google = server();
     const second = await staged(google.gmail, FILE_CAPS.googleMcp + 1);
     await expect(transfer(second.from, toDraft, second.ctx)).rejects.toThrow(/cap is/);

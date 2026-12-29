@@ -1,16 +1,17 @@
-// The one place the gateway still calls Gmail's REST API: reading one draft
-// and setting its From address. Google's MCP server has no From parameter
+// The one place the gateway still calls Gmail's REST API: reading one draft,
+// its files included, and setting its From address. Google's MCP server has no From parameter
 // anywhere, refuses get_message on a draft and never lists a draft's files.
 //
 // Google's policy wants agents on MCP, so this is a deliberate exception,
-// taken by the owner, and it is kept to the two calls below. Do not add to it:
+// taken by the owner, and it is kept to drafts.get and drafts.update. Do not add to it:
 // anything the MCP server can do goes through gmailmcp.ts.
 
 import { boundFetch, type Fetcher } from "@toolbox/mcp-shared";
+import PostalMime from "postal-mime";
 import { FileError } from "./files/types";
 import { GmailNotFoundError } from "./gmailmcp";
 import { GoogleMcpError } from "./googlemcp";
-import { base64UrlToBytes } from "./mime";
+import { base64UrlToBytes, bytesToBase64, type OutgoingAttachment } from "./mime";
 
 const DRAFTS = "https://gmail.googleapis.com/gmail/v1/users/me/drafts";
 const UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me/drafts";
@@ -153,19 +154,42 @@ export class DraftRest {
     return view(await this.fetchDraft(draftId, "full"));
   }
 
+  private async rawMessage(draftId: string): Promise<{ messageId: string; threadId?: string; bytes: Uint8Array }> {
+    const { id = "", threadId, raw } = (await this.fetchDraft(draftId, "raw")).message ?? {};
+    if (!raw) throw new GoogleMcpError("Gmail did not send the draft's content. Nothing was changed.");
+    if ((raw.length * 3) / 4 > REWRITE_BYTE_CAP) {
+      throw new FileError(413, "the draft is too large to change here. Nothing was changed; it can be changed in Gmail.");
+    }
+    return { messageId: id, threadId, bytes: base64UrlToBytes(raw) };
+  }
+
+  /**
+   * The draft's files with their bytes, and the message id they belong to.
+   * Refused when a picture is part of the text: the MCP server would save it
+   * as an ordinary attachment and leave a hole where it was.
+   */
+  async files(draftId: string): Promise<{ messageId: string; files: OutgoingAttachment[] }> {
+    const { messageId, bytes } = await this.rawMessage(draftId);
+    const mail = await PostalMime.parse(bytes, { rfc822Attachments: true, forceRfc822Attachments: true });
+    const files = mail.attachments.map(({ filename, mimeType, content, contentId, related }) => {
+      const cid = contentId?.replace(/^<|>$/g, "");
+      if (related || (cid && mail.html?.includes(`cid:${cid}`))) {
+        throw new FileError(409, "the draft has a picture inside its text, which this change would break. Nothing was changed; ask the owner to make the change in Gmail.");
+      }
+      const data = typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
+      return { filename: filename || "attachment", mimeType, base64: bytesToBase64(data) };
+    });
+    return { messageId, files };
+  }
+
   /**
    * Saves the draft with another From address and reads it back, because Gmail
    * quietly puts its default in place of an address it may not send as.
    * `replaced` is the message id the draft had before, `previous` its sender.
    */
   async setFrom(draftId: string, address: string): Promise<{ draft: DraftView; replaced: string; previous: string }> {
-    const before = await this.fetchDraft(draftId, "raw");
-    const { id: replaced = "", threadId, raw } = before.message ?? {};
-    if (!raw) throw new GoogleMcpError("Gmail did not send the draft's content. Nothing was changed.");
-    if ((raw.length * 3) / 4 > REWRITE_BYTE_CAP) {
-      throw new FileError(413, "the draft is too large to change its From address here. Nothing was changed; choose it in Gmail.");
-    }
-    const [head, rest, previous] = withFrom(base64UrlToBytes(raw), address);
+    const { messageId: replaced, threadId, bytes } = await this.rawMessage(draftId);
+    const [head, rest, previous] = withFrom(bytes, address);
     const boundary = `draft_${crypto.randomUUID()}`;
     const metadata = JSON.stringify({ id: draftId, message: { ...(threadId && { threadId }) } });
     const body = new Blob([

@@ -1,14 +1,14 @@
 // The gateway's own copies of the files on the drafts it wrote.
 //
-// Google drops a draft's attachments on any change to it, and will neither
-// list, download nor forward them. So the gateway keeps what it attached, in
+// Google's MCP server drops a draft's attachments on any change to it, and will
+// neither list, download nor forward them. So the gateway keeps copies, in
 // R2, and gives the whole set again with each change.
 //
 //   - The copies live as long as the draft: a daily sweep deletes them once
 //     Gmail no longer has it (sent or deleted). Unlinking the account does too.
-//   - A record is trusted only while the draft's message id is the one the
-//     gateway's last change left. Gmail gives a draft a new one on every edit,
-//     so a draft edited elsewhere may hold files that are not known here.
+//   - A record is trusted only while the draft's message id is the one it was
+//     made for. Gmail gives a draft a new one on every edit, so the files of a
+//     draft edited elsewhere are copied afresh before it is changed.
 
 import type { StagingArea } from "./files/staging";
 import { accountOrigin, newStagedId } from "./files/staging";

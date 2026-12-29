@@ -141,7 +141,7 @@ working around it.
 ## Draft attachments
 
 A draft keeps its files when the gateway changes it. Google itself drops them on every
-change and never says what they were, so the gateway keeps copies of what it attached,
+change and never says what they were, so the gateway keeps copies of its files,
 for as long as the draft exists, and gives Google the whole set again each time.
 
 | To | Call |
@@ -158,10 +158,9 @@ for as long as the draft exists, and gives Google the whole set again each time.
 To send from another address, pass `from` to `gmail_create_draft`, or call
 `gmail_set_draft_from` on a draft that exists; later changes through the gateway keep it. A `senderNote` in an answer means that failed: check the draft's `from`.
 
-- **A file somebody added in Gmail would be lost**, because the gateway has no copy of it. Such
-  a draft is refused and the file named. Ask the person: either they make the change in Gmail,
-  or give the whole list with `attachment_refs`, that file included. Editing the text in Gmail,
-  or removing a file there, is no obstacle.
+- **A draft written or edited in Gmail is no obstacle**: the gateway copies its files before it
+  changes anything. Only a picture inside the text, or more than 10 MB of files, is refused.
+  Then ask the person to make the change in Gmail.
 - Every file is fetched before the draft is touched. If a fetch fails, the draft is as it was.
 - **A timeout is different: Google may still save the change.** Large files can take a minute.
   Do not resend straight away. Wait a minute, then look at `gmail_list_drafts`: a new
