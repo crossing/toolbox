@@ -6,12 +6,14 @@
   "workspaces": [
     "shared",
     "gateway",
+    "mail",
     "whatsapp"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p gateway/tsconfig.json && tsc --noEmit -p whatsapp/tsconfig.json",
+    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p gateway/tsconfig.json && tsc --noEmit -p mail/tsconfig.json && tsc --noEmit -p whatsapp/tsconfig.json",
     "test": "vitest run",
     "deploy:gateway": "wrangler deploy -c gateway/wrangler.jsonc",
+    "deploy:mail": "wrangler deploy -c mail/wrangler.jsonc",
     "deploy:whatsapp": "wrangler deploy -c whatsapp/wrangler.jsonc"
   },
   "devDependencies": {

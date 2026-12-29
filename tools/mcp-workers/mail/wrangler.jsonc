@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Receives the mails the gateway has forwarded to itself to get at their
+  // attachments (gateway/src/mailfetch.ts), and leaves them in the bucket.
+  // Apart from the gateway so that a gateway anywhere, a local one included,
+  // can collect them, and so that mail from strangers never reaches it.
+  "name": "gateway-mail",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  // No HTTP surface. The Email Routing rule that feeds it is set by hand;
+  // docs/mcp-workers-infra.md has the steps.
+  "workers_dev": false,
+  "vars": { "ATTACHMENT_ADDRESS": "attachments@mail.xing.works" },
+  "r2_buckets": [{ "binding": "TRANSIT_BUCKET", "bucket_name": "gateway-transit" }],
+  "observability": { "enabled": true }
+}

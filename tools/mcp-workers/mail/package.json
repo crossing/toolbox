@@ -1,0 +1,10 @@
+{
+  "name": "gateway-mail-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@toolbox/mcp-shared": "*",
+    "postal-mime": "^2.7.6"
+  }
+}
