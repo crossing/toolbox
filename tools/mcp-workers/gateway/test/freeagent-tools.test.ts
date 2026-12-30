@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/server";
-import { contactUrl, listPage, registerFreeagentReadTools, SORT_MAX_UPSTREAM_PAGES, registerFreeagentWriteTools } from "../src/freeagent";
+import { billUpdatePayload, listPage, registerFreeagentReadTools, resourceUrl, SORT_MAX_UPSTREAM_PAGES, registerFreeagentWriteTools } from "../src/freeagent";
 import {
   attachmentUrl,
   FreeAgentApiError,
@@ -275,12 +275,111 @@ describe("freeagent_bills_list", () => {
   });
 });
 
-describe("contactUrl", () => {
-  it("accepts an id or a contact API URL, nothing else", () => {
-    expect(contactUrl("42")).toBe(`${API}/contacts/42`);
-    expect(contactUrl(`${API}/contacts/42`)).toBe(`${API}/contacts/42`);
-    expect(() => contactUrl(`${API}/bills/42`)).toThrow(FreeAgentApiError);
-    expect(() => contactUrl("https://evil.example/v2/contacts/42")).toThrow(FreeAgentApiError);
+describe("resourceUrl", () => {
+  it("accepts an id or an API URL of the same kind, nothing else", () => {
+    expect(resourceUrl("contacts", "42")).toBe(`${API}/contacts/42`);
+    expect(resourceUrl("bills", `${API}/bills/42`)).toBe(`${API}/bills/42`);
+    for (const bad of [
+      `${API}/contacts/42`,
+      `${API}/bills/42/`,
+      `${API}/bills/42?x=1`,
+      `${API}/bills/../users/1`,
+      "https://evil.example/v2/bills/42",
+      "",
+    ]) {
+      expect(() => resourceUrl("bills", bad)).toThrow(/bill must be a FreeAgent bill id/);
+    }
+  });
+});
+
+describe("bill update and delete", () => {
+  /** One recurring bill; `sticky` ignores a blank `recurring`, `unreadable` fails every GET. */
+  function billApi(opts: { sticky?: boolean; unreadable?: boolean } = {}) {
+    const record: Record<string, unknown> = { url: `${API}/bills/7`, reference: "FAKE-7", recurring: "Monthly" };
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+    const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      calls.push({ method, url: String(input), ...(body !== undefined && { body }) });
+      if (method === "GET") {
+        return opts.unreadable ? new Response("", { status: 500 }) : new Response(JSON.stringify({ bill: record }));
+      }
+      if (method === "PUT") {
+        const { recurring, ...rest } = body.bill;
+        Object.assign(record, rest);
+        if (recurring) record.recurring = recurring;
+        else if (recurring === "" && !opts.sticky) delete record.recurring;
+      }
+      return new Response("");
+    };
+    return { calls, fetcher };
+  }
+
+  it("sends only the fields given, and answers with the bill read back", async () => {
+    const { calls, fetcher } = billApi();
+    const result = await tools(fetcher)("freeagent_bill_update", { bill: "7", reference: "FAKE-8" });
+    expect(calls).toEqual([
+      { method: "PUT", url: `${API}/bills/7`, body: { bill: { reference: "FAKE-8" } } },
+      { method: "GET", url: `${API}/bills/7` },
+    ]);
+    expect(result.body.bill).toMatchObject({ reference: "FAKE-8", recurring: "Monthly" });
+  });
+
+  it("turns recurrence off, and says so when FreeAgent did not", async () => {
+    const ok = billApi();
+    const done = await tools(ok.fetcher)("freeagent_bill_update", { bill: "7", recurring: "off" });
+    expect(ok.calls[0]!.body).toEqual({ bill: { recurring: "" } });
+    expect(done.isError).toBeUndefined();
+    expect(done.body.bill).not.toHaveProperty("recurring");
+
+    const ignored = await tools(billApi({ sticky: true }).fetcher)("freeagent_bill_update", { bill: "7", recurring: "off" });
+    expect(ignored.isError).toBe(true);
+    expect(ignored.content[0]!.text).toMatch(/still recurs \(Monthly\).*recurring_end_date/);
+  });
+
+  it("an update that cannot be read back is not reported as failed", async () => {
+    const result = await tools(billApi({ unreadable: true }).fetcher)("freeagent_bill_update", { bill: "7", due: "2026-01-31" });
+    expect(result.isError).toBeUndefined();
+    expect(result.body.note).toMatch(/accepted/);
+  });
+
+  it("maps every field, and refuses an empty update", () => {
+    expect(
+      billUpdatePayload({ contact: "3", date: "2026-01-01", due: "2026-01-31", comments: "", recurring: "Annually", recurring_end_date: "2027-01-01" }),
+    ).toEqual({
+      contact: `${API}/contacts/3`,
+      dated_on: "2026-01-01",
+      due_on: "2026-01-31",
+      comments: "",
+      recurring: "Annually",
+      recurring_end_date: "2027-01-01",
+    });
+    expect(() => billUpdatePayload({})).toThrow(/nothing to update/);
+  });
+
+  it("delete needs confirm, and only deletes bills", async () => {
+    const { calls, fetcher } = billApi();
+    const call = tools(fetcher);
+    expect((await call("freeagent_bill_delete", { bill: "7" })).content[0]!.text).toMatch(/confirm: true/);
+    expect((await call("freeagent_bill_delete", { bill: `${API}/expenses/7`, confirm: true })).isError).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect((await call("freeagent_bill_delete", { bill: "7", confirm: true })).body).toEqual({ deleted: `${API}/bills/7` });
+    expect(calls).toEqual([{ method: "DELETE", url: `${API}/bills/7` }]);
+  });
+});
+
+describe("VAT return tools", () => {
+  it("read the list, and one return by its period end", async () => {
+    const calls: string[] = [];
+    const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push(`${init?.method} ${String(input)}`);
+      return new Response(JSON.stringify({ vat_return: { breakdown: { rows: [{ box_number: 5, value: "1.00" }] } } }));
+    };
+    const call = tools(fetcher);
+    await call("freeagent_vat_returns_list");
+    const one = await call("freeagent_vat_return_get", { period_ends_on: "2026-01-31" });
+    expect(calls).toEqual([`GET ${API}/vat_returns`, `GET ${API}/vat_returns/2026-01-31`]);
+    expect(one.body).toEqual({ vat_return: { breakdown: { rows: [{ box_number: 5, value: "1.00" }] } } });
   });
 });
 

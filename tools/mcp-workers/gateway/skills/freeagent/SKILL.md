@@ -19,10 +19,11 @@ FreeAgent, all through the **MCP gateway**. There is no CLI: it was removed on
 ## Tools
 
 The hosted MCP gateway (connector "Gateway", `https://mcp.xing.works/mcp`) exposes
-eighteen `freeagent_*` tools. They hold their own FreeAgent tokens,
+twenty-two `freeagent_*` tools. They hold their own FreeAgent tokens,
 so they cost no 1Password authorization, reads and writes both execute directly, and
-every write is recorded in the gateway's audit log. `freeagent_explanation_delete` and
-`freeagent_attachment_delete` are destructive and take `confirm: true`.
+every write is recorded in the gateway's audit log. `freeagent_bill_delete`,
+`freeagent_explanation_delete` and `freeagent_attachment_delete` are destructive and take
+`confirm: true`.
 
 | Task | Gateway tool |
 |------|--------------|
@@ -31,11 +32,14 @@ every write is recorded in the gateway's audit log. `freeagent_explanation_delet
 | Show one transaction | `freeagent_bank_transaction_get` |
 | List bills | `freeagent_bills_list` |
 | Create a bill | `freeagent_bill_create` |
+| Change a bill, or stop it recurring | `freeagent_bill_update` (`recurring: "off"`) |
+| Delete a bill | `freeagent_bill_delete` (`confirm: true`) |
 | Create an explanation | `freeagent_explanation_create` |
 | Approve a guessed explanation | `freeagent_explanation_approve` |
 | Delete an explanation | `freeagent_explanation_delete` |
 | List / create expenses | `freeagent_expenses_list`, `freeagent_expense_create` |
 | Balance sheet / P&L / trial balance | `freeagent_balance_sheet`, `freeagent_profit_and_loss`, `freeagent_trial_balance` |
+| VAT returns: status, box figures | `freeagent_vat_returns_list`, `freeagent_vat_return_get` |
 | Look up contacts, categories, users | `freeagent_contacts_list`, `freeagent_categories_list`, `freeagent_users_list` |
 | **Attach a file** | `file_transfer` to `freeagent:bill\|explanation\|expense/<id>` (see below) |
 | Show an attachment's metadata | `freeagent_attachment_get` |
@@ -49,6 +53,20 @@ An explanation needs exactly one of `category` (ordinary spending or income),
 `paid_bill` (a payment settling a bill) or `transfer_account` (a transfer between own
 accounts; the matching transaction on the other account is explained automatically).
 Approving one clears `marked_for_review` on a bank-feed guess.
+
+Money to or from a director or employee also takes `paid_user` (from
+`freeagent_users_list`). A director lending the company money is the Director Loan Account
+category (907) plus `paid_user`; FreeAgent refuses the category alone for money in.
+`paid_user` without a category is FreeAgent's Smart User Payment, which allocates the
+money to what that user is owed.
+
+`freeagent_bill_update` changes only the fields it is given and returns the bill read back.
+It does not touch line items. FreeAgent does not document how to stop a bill recurring, so
+`recurring: "off"` is checked on the bill afterwards; if it did not take, the tool says so —
+set `recurring_end_date` instead.
+
+The VAT tools only read. A return is named by the last day of its period; its
+`breakdown.rows` carry boxes 1-9. Filing stays in the FreeAgent web UI.
 
 An expense's value is negative for money the user paid out. Its `currency` is the invoice
 currency; FreeAgent converts to the company's own.
