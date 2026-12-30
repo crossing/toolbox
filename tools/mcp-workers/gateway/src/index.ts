@@ -25,6 +25,7 @@ import {
   WRITE_SCOPE,
   type OwnerProps,
 } from "@toolbox/mcp-shared";
+import { publicPage } from "./about";
 import { vaultFor, type Env } from "./env";
 import { fileUrl, googleClientForUser, grantStoreFor, handleFilesRequest, pinDriveAccount } from "./files/http";
 import { signToken } from "./files/signed";
@@ -274,7 +275,7 @@ const authHandler = {
     if (url.pathname === "/manage" || url.pathname.startsWith("/manage/")) {
       return handleManage(request, env, url);
     }
-    return new Response("not found", { status: 404 });
+    return publicPage(request, url) ?? new Response("not found", { status: 404 });
   },
 };
 
