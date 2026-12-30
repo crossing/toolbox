@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { transfer } from "../src/files/transfer";
+import { parseSourceRef } from "../src/files/refs";
 import { makeSource } from "../src/files/sources";
 import { FILE_CAPS } from "../src/files/types";
 import { registerGmailReadTools, registerGmailWriteTools } from "../src/gmail";
@@ -116,8 +117,25 @@ describe("reading", () => {
       snippet: "See",
       body: "See attached",
       bodyMimeType: "text/plain",
-      attachments: [{ filename: "c.pdf", mimeType: "application/pdf", attachmentId: "FAKE-a1" }],
+      attachments: [{ filename: "c.pdf", mimeType: "application/pdf", attachmentId: expect.stringMatching(/^att-1-[0-9a-f]{8}$/) }],
     });
+  });
+
+  it("an attachment keeps its id from read to read, though Google's changes", async () => {
+    let reads = 0;
+    let names = ["invoice.pdf", "receipt.pdf", "receipt.pdf"];
+    const read = () => ({ ...MESSAGE, attachments: names.map((filename, i) => ({ id: `FAKE-${++reads}-${i}`, filename, mimeType: "application/pdf" })) });
+    const google = server({ get_message: read, get_thread: () => ({ id: "FAKE-t1", messages: [read()] }) });
+    const ids = (message: { attachments: { attachmentId: string }[] }) => message.attachments.map((a) => a.attachmentId);
+    const first = ids((await google.call("gmail_get_message", { message_id: "FAKE-m1" })).body);
+    expect(new Set(first).size).toBe(3);
+    expect(ids((await google.call("gmail_get_thread", { thread_id: "FAKE-t1" })).body.messages[0])).toEqual(first);
+    // What a gmail: ref is matched against when the file is fetched.
+    expect(ids({ attachments: await google.gmail.attachments("FAKE-m1") })).toEqual(first);
+    expect(() => parseSourceRef(`gmail:FAKE-m1/${first[0]}`)).not.toThrow();
+    // Were the files ever listed differently, an old id must not name another one.
+    names = ["receipt.pdf", "invoice.pdf"];
+    expect(ids({ attachments: await google.gmail.attachments("FAKE-m1") })).not.toContain(first[0]);
   });
 
   it("falls back to an HTML body, and cuts a long one", async () => {
