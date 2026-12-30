@@ -35,6 +35,14 @@ describe("explanationPayload", () => {
     ).toThrow(/exactly one/);
   });
 
+  it("paid_user goes with a category or alone, as a user's URL or id", () => {
+    const user = "https://api.freeagent.com/v2/users/1";
+    expect(explanationPayload({ ...base, category: "c", paid_user: user })).toMatchObject({ category: "c", paid_user: user });
+    expect(explanationPayload({ ...base, paid_user: "1" })).toMatchObject({ paid_user: user, category: undefined });
+    expect(() => explanationPayload({ ...base, paid_bill: "b", paid_user: user })).toThrow(/not with paid_bill/);
+    expect(() => explanationPayload({ ...base, category: "c", paid_user: "someone" })).toThrow(/user must be/);
+  });
+
   it("treats empty strings as absent", () => {
     expect(() => explanationPayload({ ...base, category: "", paid_bill: "b" })).not.toThrow();
   });

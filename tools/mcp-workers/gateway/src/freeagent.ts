@@ -11,7 +11,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { FREEAGENT_BASE_URL, FreeAgentApiError, isApiUrl, type FreeAgentClient } from "./freeagentapi";
+import { FREEAGENT_BASE_URL, FreeAgentApiError, type FreeAgentClient } from "./freeagentapi";
 import { DESTRUCTIVE, needsConfirm, READ_ONLY, run, WRITE } from "./toolutil";
 
 export type GetFreeagentClient = () => Promise<FreeAgentClient>;
@@ -25,13 +25,16 @@ const EC_STATUS = z
 
 // Exactly one of category / paid_bill / transfer_account must describe the
 // money; anything else is a caller mistake worth failing fast on, before a
-// half-formed explanation reaches the books. Pure so it unit-tests.
+// half-formed explanation reaches the books. Money to or from a user is the
+// exception: paid_user goes with a category, or alone, which FreeAgent calls a
+// Smart User Payment. Pure so it unit-tests.
 export function explanationPayload(args: {
   transaction?: string;
   bank_account?: string;
   date: string;
   value: string;
   category?: string;
+  paid_user?: string;
   description?: string;
   paid_bill?: string;
   transfer_account?: string;
@@ -42,11 +45,14 @@ export function explanationPayload(args: {
   const targets = [args.category, args.paid_bill, args.transfer_account].filter(
     (v) => v !== undefined && v !== "",
   );
-  if (targets.length !== 1) {
+  if (targets.length > 1 || (targets.length === 0 && !args.paid_user)) {
     throw new FreeAgentApiError(
       400,
-      "exactly one of category, paid_bill, or transfer_account must be given",
+      "exactly one of category, paid_bill, or transfer_account must be given (or paid_user without a category)",
     );
+  }
+  if (args.paid_user && (args.paid_bill || args.transfer_account)) {
+    throw new FreeAgentApiError(400, "paid_user goes with a category or alone, not with paid_bill or transfer_account");
   }
   return {
     bank_transaction: args.transaction,
@@ -54,6 +60,7 @@ export function explanationPayload(args: {
     dated_on: args.date,
     gross_value: args.value,
     category: args.category,
+    paid_user: args.paid_user ? resourceUrl("users", args.paid_user) : undefined,
     description: args.description,
     paid_bill: args.paid_bill,
     transfer_bank_account: args.transfer_account,
@@ -207,11 +214,52 @@ export async function listPage(
   };
 }
 
-/** A contact filter as FreeAgent wants it (an API URL), from a URL or a bare id. */
-export function contactUrl(contact: string): string {
-  if (/^\d{1,20}$/.test(contact)) return `${FREEAGENT_BASE_URL}/contacts/${contact}`;
-  if (isApiUrl(contact) && /^\/v2\/contacts\/\d{1,20}$/.test(new URL(contact).pathname)) return contact;
-  throw new FreeAgentApiError(400, `contact must be a FreeAgent contact id or its API URL (${FREEAGENT_BASE_URL}/contacts/<id>)`);
+/**
+ * The API URL of one record, from that URL or a bare id. Any other URL is
+ * refused, so a tool for one kind of record cannot change or delete another.
+ */
+export function resourceUrl(kind: "bills" | "contacts" | "users", idOrUrl: string): string {
+  if (/^\d{1,20}$/.test(idOrUrl)) return `${FREEAGENT_BASE_URL}/${kind}/${idOrUrl}`;
+  const prefix = `${FREEAGENT_BASE_URL}/${kind}/`;
+  if (idOrUrl.startsWith(prefix) && /^\d{1,20}$/.test(idOrUrl.slice(prefix.length))) return idOrUrl;
+  const name = kind.slice(0, -1);
+  throw new FreeAgentApiError(400, `${name} must be a FreeAgent ${name} id or its API URL (${prefix}<id>)`);
+}
+
+const RECURRING = [
+  "Weekly",
+  "Two Weekly",
+  "Four Weekly",
+  "Monthly",
+  "Two Monthly",
+  "Quarterly",
+  "Biannually",
+  "Annually",
+  "2-Yearly",
+] as const;
+
+/** The attributes freeagent_bill_update sends: only the ones given. Pure so it unit-tests. */
+export function billUpdatePayload(args: {
+  contact?: string;
+  reference?: string;
+  date?: string;
+  due?: string;
+  comments?: string;
+  recurring?: (typeof RECURRING)[number] | "off";
+  recurring_end_date?: string;
+}): Record<string, string> {
+  const fields = {
+    contact: args.contact === undefined ? undefined : resourceUrl("contacts", args.contact),
+    reference: args.reference,
+    dated_on: args.date,
+    due_on: args.due,
+    comments: args.comments,
+    recurring: args.recurring === "off" ? "" : args.recurring,
+    recurring_end_date: args.recurring_end_date,
+  };
+  const given = Object.entries(fields).filter((e): e is [string, string] => e[1] !== undefined);
+  if (given.length === 0) throw new FreeAgentApiError(400, "nothing to update: give at least one field to change");
+  return Object.fromEntries(given);
 }
 
 const PAGE = z.number().int().min(1).optional().describe("Page number, from 1 (default 1)");
@@ -317,7 +365,7 @@ export function registerFreeagentReadTools(server: McpServer, getClient: GetFree
           await getClient(),
           "/bills",
           "bills",
-          { view, from_date, to_date, updated_since, contact: contact ? contactUrl(contact) : undefined },
+          { view, from_date, to_date, updated_since, contact: contact ? resourceUrl("contacts", contact) : undefined },
           { page: page ?? 1, perPage: per_page ?? 25, order: sort ?? "newest", dateField: "dated_on" },
         ),
       ),
@@ -448,11 +496,38 @@ export function registerFreeagentReadTools(server: McpServer, getClient: GetFree
   );
 
   server.registerTool(
+    "freeagent_vat_returns_list",
+    {
+      description:
+        "List VAT returns: period, filing_status (unfiled, pending, rejected, filed, marked_as_filed), due date and payments. The box figures are in freeagent_vat_return_get.",
+      inputSchema: z.object({}),
+      annotations: READ_ONLY,
+    },
+    async () => run(async () => (await getClient()).get("/vat_returns")),
+  );
+
+  server.registerTool(
+    "freeagent_vat_return_get",
+    {
+      description:
+        "Show one VAT return with its figures for boxes 1-9 (breakdown.rows, by box_number), filing status and payments. Read-only: it cannot file a return.",
+      inputSchema: z.object({
+        period_ends_on: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .describe("Last day of the VAT period (YYYY-MM-DD), from freeagent_vat_returns_list"),
+      }),
+      annotations: READ_ONLY,
+    },
+    async ({ period_ends_on }) => run(async () => (await getClient()).get(`/vat_returns/${period_ends_on}`)),
+  );
+
+  server.registerTool(
     "freeagent_users_list",
     {
       // Not in the original read set, but expense_create needs a user API
       // URL and there is no other way to discover one.
-      description: "List the company's users (their API URLs are needed for freeagent_expense_create).",
+      description: "List the company's users (their API URLs are needed for freeagent_expense_create, and for paid_user in freeagent_explanation_create).",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
     },
@@ -504,16 +579,85 @@ export function registerFreeagentWriteTools(server: McpServer, getClient: GetFre
   );
 
   server.registerTool(
+    "freeagent_bill_update",
+    {
+      description:
+        "Change a bill's contact, reference, dates, comments or recurrence. Only the fields given change; line items cannot be changed here. Returns the bill as it is afterwards.",
+      inputSchema: z.object({
+        bill: z.string().describe("Bill API URL or id (from freeagent_bills_list)"),
+        contact: z.string().optional().describe("Contact API URL or id"),
+        reference: z.string().optional().describe("Bill reference"),
+        date: z.string().optional().describe("Bill date (YYYY-MM-DD)"),
+        due: z.string().optional().describe("Due date (YYYY-MM-DD)"),
+        comments: z.string().optional().describe("Comments; replaces what is there"),
+        recurring: z
+          .enum(["off", ...RECURRING])
+          .optional()
+          .describe("How often the bill repeats; off stops it repeating"),
+        recurring_end_date: z.string().optional().describe("Date the bill stops recurring (YYYY-MM-DD)"),
+      }),
+      annotations: WRITE,
+    },
+    async ({ bill, ...fields }) =>
+      run(async () => {
+        const url = resourceUrl("bills", bill);
+        const payload = billUpdatePayload(fields);
+        const client = await getClient();
+        await client.putUrl(url, { bill: payload });
+        // The update is done by now: trouble reading it back is not a failed update.
+        let after: { bill?: { recurring?: unknown } };
+        try {
+          after = (await client.getUrl(url)) as typeof after;
+        } catch {
+          return { updated: url, note: "the update was accepted, but the bill could not be read back; check it with freeagent_bills_list" };
+        }
+        // FreeAgent documents no way to stop a bill recurring other than an end
+        // date, so what a blank `recurring` did is checked rather than assumed.
+        if (fields.recurring === "off" && after.bill?.recurring) {
+          throw new FreeAgentApiError(
+            502,
+            `FreeAgent accepted the update but the bill still recurs (${String(after.bill.recurring)}). Set recurring_end_date instead; any other fields given were sent in the same update`,
+          );
+        }
+        return after;
+      }),
+  );
+
+  server.registerTool(
+    "freeagent_bill_delete",
+    {
+      description: "Delete a bill, with its line items and attachment. Requires confirm: true.",
+      inputSchema: z.object({
+        bill: z.string().describe("Bill API URL or id (from freeagent_bills_list)"),
+        confirm: z.boolean().optional(),
+      }),
+      annotations: DESTRUCTIVE,
+    },
+    async ({ bill, confirm }) => {
+      if (confirm !== true) return needsConfirm();
+      return run(async () => {
+        const url = resourceUrl("bills", bill);
+        await (await getClient()).deleteUrl(url);
+        return { deleted: url };
+      });
+    },
+  );
+
+  server.registerTool(
     "freeagent_explanation_create",
     {
       description:
-        "Explain a bank transaction. Exactly one of category (spending/income), paid_bill (a bill this payment settles), or transfer_account (the other own-account of a transfer) must be given.",
+        "Explain a bank transaction. Exactly one of category (spending/income), paid_bill (a bill this payment settles), or transfer_account (the other own-account of a transfer) must be given. Money to or from a director or employee also needs paid_user, e.g. a director's loan is its category plus paid_user; paid_user without a category lets FreeAgent allocate the payment itself (a Smart User Payment).",
       inputSchema: z.object({
         transaction: z.string().optional().describe("Bank transaction API URL (from freeagent_bank_transactions_list)"),
         bank_account: z.string().optional().describe("Bank account API URL (when creating a manual explanation)"),
         date: z.string().describe("Explanation date (YYYY-MM-DD)"),
         value: z.string().describe("Gross value (negative for money out)"),
         category: z.string().optional().describe("Category API URL"),
+        paid_user: z
+          .string()
+          .optional()
+          .describe("User the money was paid to or received from: API URL or id (from freeagent_users_list)"),
         description: z.string().optional(),
         paid_bill: z.string().optional().describe("Bill API URL this payment settles"),
         transfer_account: z.string().optional().describe("Other bank account API URL for a transfer"),
