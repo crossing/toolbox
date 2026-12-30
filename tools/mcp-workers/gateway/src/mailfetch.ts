@@ -76,7 +76,7 @@ export class MailFetch {
       throw new FileError(501, "attachments can only be fetched by mail, and ATTACHMENT_ADDRESS is not set on this gateway");
     }
     const listed = await gmail.attachments(messageId);
-    // Ids can change between reads of a message; a lone attachment is unambiguous.
+    // Not every id is one of the gateway's (it used to pass on Google's); a lone attachment is unambiguous.
     const wanted = listed.find((a) => a.attachmentId === attachmentId) ?? (listed.length === 1 ? listed[0] : undefined);
     if (!wanted) {
       throw new FileError(404, `message "${messageId}" has no attachment with that id; read the message again with gmail_get_message for current attachment ids`);

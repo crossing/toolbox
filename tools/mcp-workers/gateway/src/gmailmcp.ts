@@ -87,11 +87,23 @@ export interface McpAttachment {
   attachmentId: string;
 }
 
+/**
+ * The gateway's own id for an attachment. Google's server makes up new ids on
+ * every read of the same message, so one of its ids never matches a later read;
+ * a message's files and their order do not change. The name is in the id so
+ * that, if they ever did, the id would match nothing rather than another file.
+ */
+function attachmentId(index: number, filename: string): string {
+  let hash = 0x811c9dc5; // FNV-1a
+  for (const byte of new TextEncoder().encode(filename)) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+  return `att-${index + 1}-${hash.toString(16).padStart(8, "0")}`;
+}
+
 /** The server gives no sizes. */
 function attachmentsOf(msg: Json): McpAttachment[] {
-  return list(msg.attachments).map((entry) => {
-    const { filename, mimeType, id } = object(entry);
-    return { filename: text(filename), mimeType: text(mimeType) || "application/octet-stream", attachmentId: text(id) };
+  return list(msg.attachments).map((entry, index) => {
+    const filename = text(object(entry).filename);
+    return { filename, mimeType: text(object(entry).mimeType) || "application/octet-stream", attachmentId: attachmentId(index, filename) };
   });
 }
 
